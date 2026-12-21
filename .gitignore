@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Portable OBS (installed from Settings > Advanced > Components)
+obs/
+OBS-Studio-*/
+*.unpack/
+*.removing/
+*.zip
+
+# Speech recognition models (downloaded on demand, several GB)
+models/
+
+# Optional user-supplied ffmpeg
+ffmpeg/
+
+# Data created by the app on each PC
+settings.json
+logs/
+cache/
+clips/
+Recordings/
+Edited/
+*.mp4
+*.mkv
+
+# Local working files
+_backup_*/
+tools/apply_*.py
+CLAUDE.md
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Installer build output
+installer/.venv-build/
+installer/build/
+dist/
+runtime/
