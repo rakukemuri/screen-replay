@@ -781,6 +781,7 @@ _INSTANCE_ID = "ScreenReplay-%08x" % zlib.crc32(str(Path(__file__).resolve()).lo
 _SERVER_ID = _INSTANCE_ID + "-wake"
 _QUIT_ID = _INSTANCE_ID + "-quit"  # "Screen Replay.exe --quit" (installer, uninstaller): the running copy exits, OBS too
 QUIT_ARG = "--quit"
+INSTALL_OBS_ARG = "--install-obs"  # the installer's "Download OBS Studio" step
 _mutex = None  # held (never closed) for the whole life of the running copy
 
 
@@ -868,6 +869,50 @@ def _quit_running_copy() -> int:
     return 1
 
 
+def _install_obs_window(app: QApplication) -> int:
+    """--install-obs: downloads the portable OBS with a small progress window (called by the installer).
+    Same code as Settings > Advanced > Components: the newest release from OBS's GitHub, the pinned one as
+    fallback. 0 = OBS is there; a failure only says it can be installed later in Settings"""
+    from PySide6.QtWidgets import QProgressDialog
+    if components.obs_dir() is not None:
+        return 0
+    setup_logging()
+    dlg = QProgressDialog(tr("Downloading OBS Studio from its official GitHub…"), tr("Cancel"), 0, 1000)
+    dlg.setWindowTitle("Screen Replay")
+    dlg.setMinimumWidth(420)
+    dlg.setAutoClose(False)
+    dlg.setAutoReset(False)
+    dlg.setMinimumDuration(0)
+    cancel = threading.Event()
+    dlg.canceled.connect(cancel.set)
+    state = {"p": 0.0, "done": False, "err": ""}
+
+    def work():
+        try:
+            components.install_obs(lambda f: state.update(p=f), cancel)
+        except components.Cancelled:
+            state["err"] = "cancelled"
+        except Exception as e:  # noqa: BLE001 - shown to the user
+            log.error("OBS download from the installer failed: %s", e)
+            state["err"] = str(e) or type(e).__name__
+        state["done"] = True
+
+    threading.Thread(target=work, daemon=True).start()
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    while not state["done"]:
+        dlg.setValue(int(state["p"] * 1000))
+        app.processEvents()
+        time.sleep(0.05)
+    dlg.hide()
+    if state["err"] and state["err"] != "cancelled":
+        QMessageBox.warning(None, "Screen Replay",
+                            tr("Could not download OBS: {msg}\n\nYou can install it later in Settings > Advanced > "
+                               "Components").format(msg=tr_error(state["err"])))
+    return 0 if not state["err"] else 1
+
+
 def _listen_for_quit(win) -> QLocalServer:
     QLocalServer.removeServer(_QUIT_ID)
     server = QLocalServer(win)
@@ -926,6 +971,11 @@ def main() -> None:
     th.init_theme()
     cfg = oc.load_config()
     i18n.set_language(cfg["gui"].get("language", "en"))
+    for a in sys.argv[1:]:
+        if a.startswith("--lang="):  # the installer passes the language picked in its wizard
+            i18n.set_language(a.split("=", 1)[1])
+    if INSTALL_OBS_ARG in sys.argv[1:]:
+        sys.exit(_install_obs_window(app))
     if not _acquire_instance():
         # already open: show its window and quit, OBS and the buffer are not touched. Still closing: wait for it
         if not _wait_for_instance(app):

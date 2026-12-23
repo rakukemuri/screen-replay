@@ -233,8 +233,14 @@ def estimate_buffer_mb(cfg: dict) -> int:
 
 
 def total_ram_mb() -> int | None:
+    """Installed RAM; if the BIOS does not report it, the RAM usable by Windows
+    (smaller: without the part reserved for hardware such as an integrated GPU)"""
     if os.name != "nt":
         return None
+
+    kb = ctypes.c_ulonglong()
+    if ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kb)) and kb.value:
+        return int(kb.value // 1024)
 
     class MEMORYSTATUSEX(ctypes.Structure):
         _fields_ = [

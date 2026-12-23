@@ -39,12 +39,17 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
+en.GetObs=Download OBS Studio (about 240 MB) from its official GitHub. Without it the program cannot record
+ru.GetObs=Скачать OBS Studio (около 240 МБ) с официального GitHub. Без неё программа не может записывать
+en.GettingObs=Downloading OBS Studio…
+ru.GettingObs=Скачиваю OBS Studio…
 en.AutoStart=Start with Windows (hidden in the tray)
 ru.AutoStart=Запускать вместе с Windows (свёрнутой в трей)
 en.RemoveData=Also delete the downloaded components (OBS, speech models), cache and settings?%n%nYour clips in the Recordings and Edited folders are kept.
 ru.RemoveData=Удалить также скачанные компоненты (OBS, модели распознавания речи), кэш и настройки?%n%nВаши клипы в папках Recordings и Edited останутся.
 
 [Tasks]
+Name: "obs"; Description: "{cm:GetObs}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "{cm:AutoStart}"; Flags: unchecked
 
@@ -65,6 +70,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExe}"" --tray"; Tasks: autostart
 
 [Run]
+; the program downloads OBS itself (same code as Settings > Advanced > Components); skipped if it is there
+Filename: "{app}\{#AppExe}"; Parameters: "--install-obs --lang={language}"; StatusMsg: "{cm:GettingObs}"; Tasks: obs; Flags: waituntilterminated
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]

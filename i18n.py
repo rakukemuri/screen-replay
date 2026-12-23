@@ -214,6 +214,9 @@ RU: dict[str, str] = {
     "OBS is not installed yet. Install it in Settings > Advanced":
         "OBS ещё не установлена. Установи её в Настройки > Дополнительно",
     "OBS installed, starting the replay buffer": "OBS установлена, запускаю буфер",
+    "Downloading OBS Studio from its official GitHub…": "Скачиваю OBS Studio с официального GitHub…",
+    "Could not download OBS: {msg}\n\nYou can install it later in Settings > Advanced > Components":
+        "Не удалось скачать OBS: {msg}\n\nЕё можно установить позже: Настройки > Дополнительно > Компоненты",
     "Speech is recognised on this PC, nothing is sent anywhere. The model {name} is not downloaded yet (about {gb} GB, the model can be changed in Settings > Advanced). Download now?":
         "Речь распознаётся на этом компьютере, ничего никуда не отправляется. Модель {name} ещё не скачана "
         "(около {gb} ГБ, модель можно сменить в Настройки > Дополнительно). Скачать сейчас?",
