@@ -106,6 +106,9 @@ NVENC_CANDIDATES: dict[str, list[str]] = {
 }
 X264_ID = "obs_x264"
 
+# frame rates offered in Settings, limited by the refresh rate of the display (GitHub issue 2)
+FPS_CHOICES = (30, 60, 75, 120, 144, 165, 240)
+
 # "Generic PnP Monitor: 2560x1440 @ 0,0" (how OBS labels monitors in its list)
 MONITOR_RE = re.compile(r"(\d+)\s*x\s*(\d+)\s*@\s*(-?\d+)\s*,\s*(-?\d+)")
 
@@ -303,13 +306,70 @@ def list_monitors() -> list[dict]:
             result.append({
                 "name": info.szDevice, "x": r.left, "y": r.top,
                 "width": r.right - r.left, "height": r.bottom - r.top,
-                "primary": bool(info.dwFlags & 1),
+                "primary": bool(info.dwFlags & 1), "hz": _refresh_rate(info.szDevice),
             })
         return True
 
     callback = proc_type(_cb)
     ctypes.windll.user32.EnumDisplayMonitors(None, None, callback, 0)
     return result
+
+
+def _refresh_rate(device: str) -> int:
+    """Current refresh rate of a display in Hz, 0 if unknown"""
+    from ctypes import wintypes
+
+    class DEVMODEW(ctypes.Structure):  # the display variant of the union
+        _fields_ = [
+            ("dmDeviceName", wintypes.WCHAR * 32), ("dmSpecVersion", wintypes.WORD), ("dmDriverVersion", wintypes.WORD),
+            ("dmSize", wintypes.WORD), ("dmDriverExtra", wintypes.WORD), ("dmFields", wintypes.DWORD),
+            ("dmPositionX", wintypes.LONG), ("dmPositionY", wintypes.LONG), ("dmDisplayOrientation", wintypes.DWORD),
+            ("dmDisplayFixedOutput", wintypes.DWORD), ("dmColor", ctypes.c_short), ("dmDuplex", ctypes.c_short),
+            ("dmYResolution", ctypes.c_short), ("dmTTOption", ctypes.c_short), ("dmCollate", ctypes.c_short),
+            ("dmFormName", wintypes.WCHAR * 32), ("dmLogPixels", wintypes.WORD), ("dmBitsPerPel", wintypes.DWORD),
+            ("dmPelsWidth", wintypes.DWORD), ("dmPelsHeight", wintypes.DWORD), ("dmDisplayFlags", wintypes.DWORD),
+            ("dmDisplayFrequency", wintypes.DWORD), ("dmICMMethod", wintypes.DWORD), ("dmICMIntent", wintypes.DWORD),
+            ("dmMediaType", wintypes.DWORD), ("dmDitherType", wintypes.DWORD), ("dmReserved1", wintypes.DWORD),
+            ("dmReserved2", wintypes.DWORD), ("dmPanningWidth", wintypes.DWORD), ("dmPanningHeight", wintypes.DWORD),
+        ]
+
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(dm)
+    if not ctypes.windll.user32.EnumDisplaySettingsW(device, -1, ctypes.byref(dm)):  # -1 = the current mode
+        return 0
+    return clean_hz(int(dm.dmDisplayFrequency))
+
+
+def clean_hz(hz: int) -> int:
+    """Windows cuts fractional rates down: 59.94 Hz is reported as 59, 143.9 as 143"""
+    if hz <= 1:  # 0 and 1 mean "hardware default"
+        return 0
+    return next((n for n in (*FPS_CHOICES, 100, 180) if n - hz == 1), hz)
+
+
+def display_hz(index: int, obs_names: list[str] | None = None) -> int:
+    """Refresh rate of the display picked in Settings (0 = primary), 0 if unknown. OBS lists displays in its
+    own order, so with its names the display is found by position"""
+    if index >= 1 and obs_names and index <= len(obs_names):
+        m = MONITOR_RE.search(obs_names[index - 1])
+        if m:
+            pos = (int(m.group(3)), int(m.group(4)))
+            hit = next((d for d in list_monitors() if (d["x"], d["y"]) == pos), None)
+            if hit:
+                return hit["hz"]
+    mon = pick_windows_monitor(index)
+    return mon["hz"] if mon else 0
+
+
+def fps_choices(hz: int, current: int) -> list[int]:
+    """Frame rates offered for a display: 30, 60, the usual ones up to its refresh rate and that rate itself.
+    The saved value always stays in the list"""
+    return sorted({30, 60, current} | {f for f in FPS_CHOICES if f <= hz} | ({hz} if hz >= 30 else set()))
+
+
+def wgc_capped() -> bool:
+    """Before Windows 11 24H2 (build 26100) Windows Graphics Capture gives about 60 frames per second at most"""
+    return os.name == "nt" and sys.getwindowsversion().build < 26100
 
 
 def pick_windows_monitor(index: int) -> dict | None:

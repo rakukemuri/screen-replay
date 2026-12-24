@@ -22,7 +22,7 @@ desktop_device = "default"     # audio output device id (pick it in Settings in 
 mic_device = "default"         # microphone device id
 
 [video]
-fps = 60                       # 60 or 30
+fps = 60                       # 30, 60 or more, up to the refresh rate of the display
 output_width = 1920            # output resolution (monitor aspect ratio is preserved)
 output_height = 1080
 scale_filter = "bilinear"      # bilinear is the fastest; also bicubic, lanczos, area

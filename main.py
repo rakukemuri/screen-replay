@@ -6,6 +6,7 @@ import logging
 import os
 import logging.handlers
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -191,6 +192,7 @@ class MainWindow(QMainWindow):
         self.saving = False
         self.starting = False
         self.closing = False
+        self._restart = False  # start a new copy once this one is closing (language change)
         self.quitting = False  # Quit from the tray menu: the close button only hides the window to the tray
         self._tray_hint_shown = False
         self.instance_server = None  # QLocalServer answering second launches, see main()
@@ -199,6 +201,7 @@ class MainWindow(QMainWindow):
         self._devices_loaded = False
         self.hotkey: hk.GlobalHotkey | None = None
 
+        th.theme.window = self
         self.setWindowTitle("Screen Replay")
         self.setWindowIcon(app_icon())
         self.resize(1240, 820)
@@ -466,10 +469,31 @@ class MainWindow(QMainWindow):
             return
         oc.save_user_settings({"gui": {"language": lang}})
         self.cfg["gui"]["language"] = lang
-        # the interface is built once at start, so the new language shows after a restart
-        msg = ("Язык изменится после перезапуска программы" if lang == "ru"
-               else "The language changes after restarting the app")
-        self.toast.show_message(msg, "ok", ms=8000)
+        if lang == i18n.LANG:  # switched back to the language on screen
+            return
+        # the interface is built once at start, so the new language needs a restart. The close button only hides
+        # the window to the tray, so the restart is offered here (GitHub issue 1). Texts are in the new language
+        ru = lang == "ru"
+        box = QMessageBox(QMessageBox.Question, "Screen Replay",
+                          "Чтобы сменить язык, нужно перезапустить программу.\n\nЗапись в буфере при этом очистится. "
+                          "Если она нужна, сначала сохраните клип." if ru else
+                          "The program has to restart to change the language.\n\nEverything in the replay buffer will be "
+                          "cleared. Save a clip first if you need it.", parent=self)
+        now = box.addButton("Перезапустить" if ru else "Restart now", QMessageBox.AcceptRole)
+        later = box.addButton("Позже" if ru else "Later", QMessageBox.RejectRole)
+        box.setDefaultButton(later)
+        box.setEscapeButton(later)
+        box.exec()
+        if box.clickedButton() is now:
+            self.restart_app()
+            return
+        self.toast.show_message("Язык сменится после выхода через значок в трее и нового запуска" if ru else
+                                "The language changes after you quit from the tray icon and start again", "ok", ms=8000)
+
+    def restart_app(self):
+        """Real exit, then a new copy: it is started from closeEvent and waits there until this one is gone"""
+        self._restart = True
+        self.quit_app()
 
     def _update_preview(self):
         if (self._preview_busy or self.closing or not self.isVisible() or self.isMinimized()
@@ -751,6 +775,8 @@ class MainWindow(QMainWindow):
             self.tray.hide()
         if self.instance_server is not None:  # from now on a new launch waits for our exit instead of waking us
             self.instance_server.close()
+        if self._restart:
+            _start_new_copy()
         self.timer.stop()
         self.preview_timer.stop()
         self.hide()
@@ -847,6 +873,16 @@ def _wait_for_instance(app: QApplication) -> bool:
             note.hide()
             note.deleteLater()
         app.setQuitOnLastWindowClosed(True)
+
+
+def _start_new_copy() -> None:
+    args = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
+    # the variable makes the installed build start as a program of its own, not as a child of this copy
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    try:
+        subprocess.Popen(args, cwd=str(oc.APP_DIR), env=env, close_fds=True)
+    except OSError as e:
+        log.error("Could not start the program again: %s", e)
 
 
 def _quit_running_copy() -> int:

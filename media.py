@@ -318,6 +318,8 @@ def _export(src: Path, dst: Path, start: float, end: float, crop: Crop | None = 
             else:
                 vf.append(_scale_box(*box))
         rfps = plan[2] if preset == "discord" and plan else 0
+        if preset in _HEIGHT and probe(src).fps > 61:  # their bitrate is meant for 60 fps
+            rfps = 60
         if rfps:
             vf.append(f"fps={rfps}")
         if preset != "original":

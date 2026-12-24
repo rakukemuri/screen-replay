@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt
 from PySide6.QtCore import QRectF
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QGraphicsEffect, QAbstractScrollArea, QAbstractSlider, QScrollBar, QAbstractButton, QAbstractSpinBox, QApplication, QComboBox, QFrame,
                                QKeySequenceEdit, QLineEdit, QPushButton, QSlider, QWidget)
 
@@ -302,6 +302,7 @@ class ThemeManager:
         self.font = STYLES[self.style]["font"]
         self._buttons: list[tuple[weakref.ref, str, str, int, str | None]] = []
         self._listeners: list = []
+        self.window: QWidget | None = None  # the main window, carries the style sheet (see apply)
         fams = set(QFontDatabase.families())
         self.icon_family = next((f for f in _ICON_FAMILIES if f in fams), None)
         self._sizer = _Sizer()
@@ -363,7 +364,15 @@ class ThemeManager:
         f = QFont(self.font)
         f.setPointSizeF(10)
         app.setFont(f)
-        app.setStyleSheet(stylesheet(self.c, self.s, self.font))
+        # on the window, not on the application: Qt then restyles its widgets in one pass (about 3 times faster), and
+        # every menu and dialog here has a parent in the window, so it gets the same style
+        (self.window or app).setStyleSheet(stylesheet(self.c, self.s, self.font))
+        for cb in self.window.findChildren(QComboBox) if self.window else ():
+            box = cb.view().parentWidget()  # the open list: its corners outside the rounded frame
+            pal = box.palette()
+            for role in (QPalette.Window, QPalette.Base):
+                pal.setColor(role, QColor(self.c["surface"]))
+            box.setPalette(pal)
         for w in app.allWidgets():
             if w.objectName() in DECOR_NAMES:
                 try:

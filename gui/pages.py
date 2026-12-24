@@ -622,9 +622,8 @@ class SettingsPage(QWidget):
         self.method.addItem(tr("Automatic (OBS decides)"), "auto")
         self._row(g, tr("Capture method"), tr("WGC works with HDR and any GPU. DXGI is lighter, but may give a black screen"), self.method)
         self.fps = QComboBox()
-        self.fps.addItem(tr("60 fps"), 60)
-        self.fps.addItem(tr("30 fps"), 30)
-        self._row(g, tr("Frame rate"), tr("30 fps halves the size of clips"), self.fps)
+        self._obs_displays: list[str] | None = None
+        self.fps_hint = self._row(g, tr("Frame rate"), " ", self.fps)  # filled by _fill_fps and _fps_note
         self.res = QComboBox()
         for name, w, h in RESOLUTIONS:
             self.res.addItem(tr(name) if name == "Native" else f"{name}  ({w}x{h})", (w, h))
@@ -858,6 +857,9 @@ class SettingsPage(QWidget):
             combo.view().setMinimumWidth(COMBO_W)
             combo.view().setTextElideMode(Qt.ElideNone)
             combo.currentTextChanged.connect(lambda t, c=combo: c.setToolTip(t))
+        self.display.currentIndexChanged.connect(lambda _: None if self._loading else self._fill_fps())
+        for w in (self.fps, self.method):
+            w.currentIndexChanged.connect(lambda _: None if self._loading else self._fps_note())
         self.load(cfg)
         th.theme.on_change(lambda: self._set_dirty(self.btn_apply.isEnabled()))
         self.meter_timer = QTimer(self)
@@ -1011,7 +1013,7 @@ class SettingsPage(QWidget):
             self.set_displays(None)
         self._select(self.display, int(cap.get("monitor", 0)))
         self._select(self.method, str(cap.get("method", "wgc")).lower())
-        self._select(self.fps, int(v["fps"]))
+        self._fill_fps(int(v["fps"]))
         want = (int(v["output_width"]), int(v["output_height"]))
         i = next((k for k, (_, w, h) in enumerate(RESOLUTIONS) if (w, h) == want), 1)
         self.res.setCurrentIndex(i)
@@ -1260,20 +1262,45 @@ class SettingsPage(QWidget):
                 it.setEnabled(ok)
                 it.setToolTip("" if ok else tr("Your graphics card cannot encode this format"))
 
+    def _fill_fps(self, current: int | None = None):
+        """Frame rates of the chosen display. current = the value to select (default: keep the selected one)"""
+        was = self._loading
+        self._loading = True
+        cur = int(current or self.fps.currentData() or 60)
+        hz = oc.display_hz(int(self.display.currentData() or 0), self._obs_displays)
+        self.fps.clear()
+        for f in reversed(oc.fps_choices(hz, cur)):
+            self.fps.addItem(tr("{n} fps (as the display)" if f == hz else "{n} fps").format(n=f), f)
+        self._select(self.fps, cur)
+        self._loading = was
+        self._fps_note()
+
+    def _fps_note(self):
+        high = int(self.fps.currentData() or 60) > 60
+        if high and oc.wgc_capped() and self.method.currentData() != "dxgi":
+            text = tr("On this version of Windows only DXGI duplication gives more than 60 fps")
+        elif high:
+            text = tr("Above 60 fps loads the graphics card more and needs a higher bitrate")
+        else:
+            text = tr("The list follows the refresh rate of the display")
+        self.fps_hint.setText(text)
+
     def set_displays(self, names: list[str] | None):
         was = self._loading
         self._loading = True
+        self._obs_displays = names
         cur = self.display.currentData()
         self.display.clear()
         for idx, text in display_items(None, names):
             self.display.addItem(text, idx)
         self._select(self.display, cur if cur is not None else int(self.cfg["capture"].get("monitor", 0)))
+        self._fill_fps()
         self._loading = was
 
     def _relabel_quality(self):
         """Hint under Quality: recommended ranges for the chosen codec and fps"""
         codec, fps = self.codec.currentData() or "h264", int(self.fps.currentData() or 60)
-        k = 1.0 if fps >= 60 else 0.65
+        k = (fps / 60) ** 0.6  # twice the frames need about 1.5 times the bitrate
         r = ["{}-{}".format(*(int(5 * round(v * k / 5)) if v * k >= 20 else int(round(v * k)) for v in p))
              for p in RECOMMEND.get(codec, RECOMMEND["h264"])]
         self.quality_hint.setText(tr("{codec}, {fps} fps: Full HD {a}, 1440p {b}, 4K {c} Mbit/s").format(

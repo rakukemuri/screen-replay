@@ -19,9 +19,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -42,8 +44,10 @@ _GIGAAM4 = "https://huggingface.co/ai-babai/gigaam-v4-onnx/resolve/d39e2a200f596
 _SHERPA_REL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
 MODELS: dict[str, dict] = {
     "large-v3-turbo": {"title": "Whisper large-v3-turbo", "by": "OpenAI", "engine": "whisper",
+                       "repo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
                        "bytes": 1_620_000_000, "langs": "99", "check": ["model.bin"]},
     "large-v3": {"title": "Whisper large-v3", "by": "OpenAI", "engine": "whisper",
+                 "repo": "Systran/faster-whisper-large-v3",
                  "bytes": 3_090_000_000, "langs": "99", "check": ["model.bin"]},
     "gigaam-v4": {"title": "GigaAM v4", "by": "Sber", "engine": "sherpa", "kind": "ctc", "feature_dim": 64,
                   "bytes": 242_000_000, "langs": "ru en",
@@ -620,18 +624,12 @@ def _download_model(key: str, job_progress) -> Path:
     m = MODELS[key]
     out.mkdir(parents=True, exist_ok=True)
     if m["engine"] == "whisper":
-        from faster_whisper.utils import download_model
-        done = threading.Event()
-
-        def watch():
-            while not done.wait(0.5):
-                size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
-                job_progress(min(0.99, size / m["bytes"]), "download")
-        threading.Thread(target=watch, daemon=True).start()
-        try:
-            download_model(key, output_dir=str(out))
-        finally:
-            done.set()
+        # not huggingface_hub: its Xet transfer is known to hang half-way without an error (GitHub issue 1)
+        got = 0
+        for name in _whisper_files(m["repo"]):
+            url = f"https://huggingface.co/{m['repo']}/resolve/main/{name}"
+            got += _fetch(url, out / name, lambda n, g=got: job_progress(min(0.99, (g + n) / m["bytes"]), "download"))
+        shutil.rmtree(out / ".cache", ignore_errors=True)  # unfinished files of huggingface_hub
     elif "files" in m:
         got = 0
         for name, url in m["files"].items():
@@ -648,22 +646,151 @@ def _download_model(key: str, job_progress) -> Path:
     return out
 
 
-def _fetch(url: str, dst: Path, on_bytes) -> int:
-    """Downloads url to dst through a .part file; on_bytes(downloaded bytes). Returns the size"""
+def _whisper_files(repo: str) -> list[str]:
+    """Files of a faster-whisper model, model.bin last: once it is in place the model counts as ready"""
     import urllib.request
-    part = dst.with_name(dst.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "ScreenReplay"})
-    n = 0
-    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
-        while True:
-            buf = r.read(1 << 20)
-            if not buf:
-                break
-            f.write(buf)
-            n += len(buf)
-            on_bytes(n)
+    req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}", headers=_UA)
+    for attempt in range(FETCH_TRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:
+                names = [f["rfilename"] for f in json.load(r)["siblings"]]
+            break
+        except OSError as e:
+            if attempt == FETCH_TRIES - 1:
+                raise _broken(req.full_url, e) from e
+            time.sleep(min(10, 2 ** attempt))
+    need = ("config.json", "preprocessor_config.json", "tokenizer.json", "model.bin")
+    return sorted((n for n in names if n in need or n.startswith("vocabulary.")), key=lambda n: n == "model.bin")
+
+
+_UA = {"User-Agent": "ScreenReplay"}
+FETCH_CONNS = 8            # one connection to Hugging Face is often much slower than the line
+FETCH_CHUNK = 16 << 20
+FETCH_TIMEOUT = 30         # s without a single byte: the connection is dropped and the chunk is asked again
+FETCH_TRIES = 6            # failures of one chunk in a row
+
+
+def _broken(url: str, e: Exception) -> SubtitlesError:
+    from urllib.parse import urlsplit
+    return SubtitlesError(f"The connection to {urlsplit(url).netloc} keeps breaking, press Download again to "
+                          f"continue: {e}")
+
+
+def _fetch(url: str, dst: Path, on_bytes) -> int:
+    """Downloads url to dst; on_bytes(downloaded bytes). Returns the size.
+    Big files go in chunks over several connections into a .part file; finished chunks are listed in .part.json,
+    so a broken or cancelled download continues where it stopped"""
+    import http.client
+    import urllib.error
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    part, state = dst.with_name(dst.name + ".part"), dst.with_name(dst.name + ".part.json")
+    lock, stop = threading.Lock(), threading.Event()
+    errors = (OSError, http.client.HTTPException)  # URLError and timeouts are OSError
+
+    def attempts(work):
+        for attempt in range(FETCH_TRIES):
+            try:
+                return work()
+            except errors as e:
+                gone = isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410)
+                if isinstance(e, OSError) and e.errno == 28:  # disk full: trying again does not help
+                    raise
+                if gone or attempt == FETCH_TRIES - 1:
+                    raise _broken(url, e) from e
+                if stop.wait(min(10, 2 ** attempt)):
+                    raise
+
+    def probe():
+        req = urllib.request.Request(url, headers={**_UA, "Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:
+            rng = r.headers.get("Content-Range", "")
+            size = int(rng.rsplit("/", 1)[1]) if r.status == 206 and rng.rsplit("/", 1)[-1].isdigit() else 0
+            return size, r.headers.get("ETag", "")
+
+    try:
+        total, etag = attempts(probe)
+    except SubtitlesError as e:
+        if not (isinstance(e.__cause__, urllib.error.HTTPError) and e.__cause__.code == 416):  # an empty file
+            raise
+        total, etag = 0, ""
+
+    if not total:  # the server cannot send parts
+        def whole():
+            n = 0
+            with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=FETCH_TIMEOUT) as r, \
+                    open(part, "wb") as f:
+                want = int(r.headers.get("Content-Length") or 0)
+                while buf := r.read(1 << 20):
+                    f.write(buf)
+                    n += len(buf)
+                    on_bytes(n)
+            if want and n != want:
+                raise ConnectionError(f"got {n} of {want} bytes")
+            return n
+        n = attempts(whole)
+        os.replace(part, dst)
+        return n
+
+    ident = {"size": total, "etag": etag, "chunk": FETCH_CHUNK}
+    done: set[int] = set()
+    try:
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        if part.stat().st_size == total and all(saved.get(k) == v for k, v in ident.items()):
+            done = set(saved["done"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if not done:
+        with open(part, "wb") as f:
+            f.truncate(total)
+    count = (total + FETCH_CHUNK - 1) // FETCH_CHUNK
+
+    def span(i: int) -> tuple[int, int]:
+        return i * FETCH_CHUNK, min(total, (i + 1) * FETCH_CHUNK)
+    got = {i: span(i)[1] - span(i)[0] for i in done}  # chunk -> bytes received
+
+    def chunk(i: int) -> None:
+        first, end = span(i)
+
+        def work():
+            if stop.is_set():
+                return
+            pos = first
+            req = urllib.request.Request(url, headers={**_UA, "Range": f"bytes={first}-{end - 1}"})
+            with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r, open(part, "r+b") as f:
+                if r.status != 206:
+                    raise ConnectionError(f"unexpected answer {r.status}")
+                f.seek(first)
+                while pos < end and not stop.is_set():
+                    buf = r.read(min(1 << 18, end - pos))
+                    if not buf:
+                        raise ConnectionError("the connection was closed early")
+                    f.write(buf)
+                    pos += len(buf)
+                    with lock:
+                        got[i] = pos - first
+                        on_bytes(sum(got.values()))
+            if pos < end:
+                return
+            with lock:
+                done.add(i)
+                tmp = state.with_name(state.name + ".tmp")
+                tmp.write_text(json.dumps({**ident, "done": sorted(done)}), encoding="utf-8")
+                os.replace(tmp, state)
+        try:
+            attempts(work)
+        except BaseException:
+            stop.set()  # the other connections stop too, their finished chunks are kept
+            raise
+
+    with ThreadPoolExecutor(FETCH_CONNS) as pool:
+        jobs = [pool.submit(chunk, i) for i in range(count) if i not in done]
+    failed = [e for e in (j.exception() for j in jobs) if e is not None]
+    if failed:
+        raise next((e for e in failed if isinstance(e, SubtitlesError)), failed[0])
     os.replace(part, dst)
-    return n
+    state.unlink(missing_ok=True)
+    return total
 
 
 def _unpack(arc: Path, out: Path) -> None:

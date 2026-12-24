@@ -141,10 +141,14 @@ RU: dict[str, str] = {
     "Capture method": "Способ захвата",
     "WGC works with HDR and any GPU. DXGI is lighter, but may give a black screen":
         "WGC работает с HDR и любой видеокартой. DXGI легче, но может дать чёрный экран",
-    "60 fps": "60 кадр/с",
-    "30 fps": "30 кадр/с",
+    "{n} fps": "{n} кадр/с",
+    "{n} fps (as the display)": "{n} кадр/с (как у экрана)",
     "Frame rate": "Частота кадров",
-    "30 fps halves the size of clips": "30 кадр/с вдвое уменьшает размер клипов",
+    "The list follows the refresh rate of the display": "Список зависит от частоты обновления экрана",
+    "Above 60 fps loads the graphics card more and needs a higher bitrate":
+        "Больше 60 кадр/с сильнее нагружает видеокарту и требует битрейт выше",
+    "On this version of Windows only DXGI duplication gives more than 60 fps":
+        "В этой версии Windows больше 60 кадр/с даёт только способ захвата DXGI",
     "Native": "Как у экрана",
     "Output resolution": "Разрешение записи",
     "Downscaled with bilinear filter, aspect ratio is kept": "Уменьшается билинейным фильтром, пропорции сохраняются",
@@ -434,6 +438,9 @@ ERRORS_RU: list[tuple[str, str]] = [
     (r"OBS is not installed", "OBS не установлен"),
     (r"Could not download Python (\S+): (.*)", "Не удалось скачать Python {0}: {1}"),
     (r"Could not download pip: (.*)", "Не удалось скачать pip: {0}"),
+    (r"SubtitlesError: (.*)", "{0}"),
+    (r"The connection to (\S+) keeps breaking, press Download again to continue: (.*)",
+     "Связь с {0} постоянно обрывается, нажмите Скачать ещё раз, загрузка продолжится: {1}"),
     (r"OBS is not running\..*", "OBS не запущен"),
     (r"Replay buffer did not start\. Check the OBS log in (.+)",
      "Буфер повтора не запустился. Посмотрите журнал OBS в {0}"),
