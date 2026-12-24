@@ -184,6 +184,7 @@ def save_message(res: replay.SaveResult) -> str:
 
 class MainWindow(QMainWindow):
     hotkeyPressed = Signal()
+    TROUBLE_DELAY = 10.0  # seconds before a silent or idle OBS gets the Restart button
 
     def __init__(self, cfg: dict, bridge: LogBridge):
         super().__init__()
@@ -198,6 +199,7 @@ class MainWindow(QMainWindow):
         self.instance_server = None  # QLocalServer answering second launches, see main()
         self._status_busy = False
         self._reconnect_at = 0.0
+        self._trouble_since: float | None = None  # OBS runs but does not answer or record since then
         self._devices_loaded = False
         self.hotkey: hk.GlobalHotkey | None = None
 
@@ -270,6 +272,13 @@ class MainWindow(QMainWindow):
         self.side_card = StatusCard()
         self.side_card.set_state(th.theme.c["muted"], tr("Starting…"), "", True)
         sl.addWidget(self.side_card)
+        # shown only when OBS is closed, crashed or stuck, see _sync_restart_button
+        self.restart_btn = QPushButton("  " + tr("Restart OBS"))
+        self.restart_btn.setCursor(Qt.PointingHandCursor)
+        th.theme.set_icon(self.restart_btn, "refresh", "text")
+        self.restart_btn.clicked.connect(self.restart_obs)
+        self.restart_btn.hide()
+        sl.addWidget(self.restart_btn)
         sep = QFrame()
         sep.setObjectName("sideSep")
         sep.setFixedHeight(1)
@@ -517,16 +526,33 @@ class MainWindow(QMainWindow):
         run_bg(self.ctrl.preview_jpeg, w, on_done=done, on_error=failed)
 
     # ---------- OBS lifecycle ----------
-    def start_obs(self):
+    def restart_obs(self):
+        """Sidebar button: closes what is left of our OBS (also a hung one) and starts it again"""
+        log.info("Restarting OBS from the sidebar")
+        self.start_obs(restart=True)
+
+    def start_obs(self, restart: bool = False):
         if self.starting:
             return
         self.starting = True
         self._show_state("starting")
 
+        def work():
+            # a status poll may still be reconnecting to the old OBS, it must not interfere with the new one
+            limit = time.monotonic() + 15
+            while self._status_busy and time.monotonic() < limit:
+                time.sleep(0.1)
+            self.ctrl.start()
+
         def done(_=None):
             self.starting = False
             self.poll_status()
             self.load_devices()
+
+        def started(_=None):
+            done()
+            if restart:
+                self.toast.show_message(tr("OBS restarted, the replay buffer is recording"), "ok")
 
         def failed(msg):
             log.error("Startup error: %s", msg)
@@ -537,7 +563,7 @@ class MainWindow(QMainWindow):
                 self.toast.show_message(tr("Could not start OBS: {msg}").format(msg=tr_error(msg)), "error", ms=9000)
             done()
 
-        run_bg(self.ctrl.start, on_done=done, on_error=failed)
+        run_bg(work, on_done=started, on_error=failed)
 
     def _open_components(self):
         self.go("settings:hotkeys")
@@ -605,6 +631,8 @@ class MainWindow(QMainWindow):
 
         def done(st):
             self._status_busy = False
+            if self.starting or self.closing:  # a restart began meanwhile, this answer is outdated
+                return
             state = ("recording" if st["buffer"] else "connected" if st["connected"]
                      else "running" if st["running"] else "stopped")
             self._show_state(state)
@@ -626,8 +654,24 @@ class MainWindow(QMainWindow):
         }[state]
         self._side_state = state
         self.side_card.set_state(color, title, detail, pulse)
+        self._sync_restart_button(state)
         self.home.set_status(state, self.ctrl)
         QTimer.singleShot(0, self._apply_min_size)  # once the new chips are polished and measured
+
+    def _sync_restart_button(self, state: str):
+        """Restart OBS: at once when OBS is closed or crashed; when it runs but does not answer or does not
+        record, only after TROUBLE_DELAY, so a short reconnect does not flash the button"""
+        now = time.monotonic()
+        if state not in ("running", "connected"):
+            self._trouble_since = None
+        elif self._trouble_since is None:
+            self._trouble_since = now
+        stuck = self._trouble_since is not None and now - self._trouble_since >= self.TROUBLE_DELAY
+        # without an installed OBS there is nothing to restart: Settings > Advanced installs it
+        want = (state == "stopped" or stuck) and self.ctrl.exe.exists()
+        if want == self.restart_btn.isHidden():
+            self.restart_btn.setVisible(want)
+            self._sync_side_preview()
 
     def load_devices(self, force: bool = False):
         if not self.ctrl.connected or (self._devices_loaded and not force):

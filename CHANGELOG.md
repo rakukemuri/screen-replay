@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.4
+
+- Subtitles no longer turn Russian speech into English when a clip starts with music or game sound
+- Choose the speech model right in the subtitles menu
+- New clips go to Videos\SCREEN REPLAY by default, your current folders stay as they are
+- Restart OBS button when OBS closes or stops responding
+- No extra OBS icon in the tray
+
 ## 1.0.3
 
 - Language change now offers a restart and applies right away

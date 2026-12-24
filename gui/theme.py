@@ -516,6 +516,7 @@ QPlainTextEdit#log {{ background: {c['surface']}; border: {bw}px solid {c['borde
 QMenu {{ background: {c['surface']}; border: {bw}px solid {c['border']}; border-radius: {r_sm}px; padding: 4px; }}
 QMenu::item {{ padding: 0 18px; min-height: {H_IN}px; border-radius: {max(4, r_sm - 2)}px; }}
 QMenu::item:selected {{ background: {c['surface3']}; }}
+QMenu::item:disabled, QMenu::item:disabled:selected {{ color: {c['muted']}; background: transparent; }}
 QGraphicsView#videoView {{ background: transparent; border: none; }}
 #playerBar {{ background: {c['surface']}; border: {bw}px solid {c['border']}; border-radius: {r_card}px; }}
 #toast {{ background: {c['surface3']}; border: 1px solid {c['border']}; border-radius: {r_sm + 4}px; }}

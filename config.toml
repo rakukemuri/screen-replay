@@ -40,7 +40,7 @@ x264_preset = "ultrafast"      # fallback if NVENC is not available
 [replay]
 buffer_seconds = 1200          # buffer length (20 minutes)
 ram_safety_factor = 1.3        # headroom for the buffer memory limit
-clips_dir = "Recordings"     # relative = inside the program folder; ~ = your user folder, %VARS% also work
+clips_dir = "%VIDEOS%/SCREEN REPLAY/Recordings"  # %VIDEOS% = your Videos folder; relative = inside the program folder; ~ and %VARS% also work
 keep_full_replay = false       # keep the full buffer file next to the clip
 on_busy = "reject"             # what to do on a second save during saving: reject | queue
 queue_timeout = 300
@@ -54,7 +54,7 @@ edited = "{YYYY}.{MM}.{DD}_{hh}-{mm}_edited"
 
 [gui]
 default_minutes = 5
-edits_dir = "Edited"          # relative = inside the program folder; where trimmed and cropped clips are saved
+edits_dir = "%VIDEOS%/SCREEN REPLAY/Edited"  # same rules as clips_dir; where trimmed and cropped clips are saved
 hotkey = "alt+f10"             # system-wide save hotkey, empty = off
 theme = "dark"                 # dark | light
 style = "chrome"               # chrome (Holo Chrome) | glass (Liquid Glass) | clay (Claymorphism) | brutal (Neo-brutalism)

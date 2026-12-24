@@ -1011,6 +1011,73 @@ def _worker_sherpa(job: dict, key: str) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# language of a track ("Detect automatically", Whisper). Whisper itself listens only to the first 30 s: with music
+# or game noise there it says "English" and writes Russian speech as English text (GitHub issue 3)
+# ---------------------------------------------------------------------------
+LANG_WINDOW = 30           # s, what Whisper hears at once
+LANG_WINDOWS = {"cuda": 12, "cpu": 5}  # pieces of a track that are listened to
+LANG_NOISE = {"nn"}        # Whisper's usual answer to plain noise
+
+
+def lang_windows(regions: list[tuple[float, float]], limit: int) -> list[float]:
+    """Starts of the pieces to listen to: they cover the loud regions, spread evenly when there are too many"""
+    starts: list[float] = []
+    for a, b in regions:
+        t = max(a, starts[-1] + LANG_WINDOW) if starts else a
+        while t < b:
+            starts.append(t)
+            t += LANG_WINDOW
+    if len(starts) > limit:
+        starts = [starts[round(i * (len(starts) - 1) / (limit - 1))] for i in range(limit)]
+    return starts
+
+
+def pick_languages(heard: dict[str, list[dict[str, float]]]) -> dict[str, str | None]:
+    """heard = {track: [{language: probability} per piece]} -> {track: language}, None = nothing heard.
+    Speech gives a sure answer (0.97 and more), music an unsure one (0.8), so sure pieces weigh much more. People in
+    one clip mostly speak one language: another track gets a language of its own only when it is clear there"""
+    votes: dict[str, dict[str, float]] = {}
+    for who, pieces in heard.items():
+        v: dict[str, float] = {}
+        for probs in pieces:
+            for lang, p in probs.items():
+                if lang not in LANG_NOISE:
+                    v[lang] = v.get(lang, 0.0) + p ** 4 * (10 if p >= 0.9 else 1)
+        votes[who] = v
+
+    def best(who: str) -> tuple[str | None, float, float]:  # language, its votes, its share of all votes
+        v = votes[who]
+        if not v:
+            return None, 0.0, 0.0
+        lang = max(v, key=v.get)
+        return lang, v[lang], v[lang] / (sum(v.values()) or 1.0)
+
+    sure = [w for w in heard if best(w)[1] >= 0.8 and best(w)[2] >= 0.7]
+    main = "mic" if "mic" in sure else max(sure, key=lambda w: best(w)[1], default=None)
+    common = best(main)[0] if main else None
+    out: dict[str, str | None] = {}
+    for who, pieces in heard.items():
+        lang = best(who)[0]
+        if common and lang != common:
+            spoken = any(p.get(common, 0.0) >= 0.5 for p in pieces)  # the common language is heard here too
+            if who not in sure or spoken:
+                lang = common
+        out[who] = lang
+    return out
+
+
+def _hear_languages(model, audio, regions, limit: int) -> list[dict[str, float]]:
+    out = []
+    for t in lang_windows(regions, limit):
+        piece = audio[int(t * SAMPLE_RATE):int((t + LANG_WINDOW) * SAMPLE_RATE)]
+        if len(piece) < SAMPLE_RATE:  # under a second says nothing
+            continue
+        _, _, probs = model.detect_language(audio=piece)
+        out.append(dict(probs[:5]))
+    return out
+
+
 def _worker(job: dict) -> int:
     key = job.get("download") or job.get("model") or DEFAULT_MODEL
     if key not in MODELS:
@@ -1036,13 +1103,22 @@ def _worker(job: dict) -> int:
         model = WhisperModel(str(path), device=device, compute_type="float16" if device == "cuda" else "int8",
                              cpu_threads=max(1, (os.cpu_count() or 4) - 2))
         _emit(device=device, info=f"model {key} on {device}")
+        langs: dict[str, str | None] = {}
+        if not job.get("language"):
+            heard = {}
+            for who, stream in tracks.items():
+                audio = _decode(job["ffmpeg"], job["src"], int(stream))
+                loud = len(audio) > 0 and float(abs(audio).max()) >= 0.003
+                heard[who] = _hear_languages(model, audio, energy_vad(audio), LANG_WINDOWS[device]) if loud else []
+            langs = pick_languages(heard)
+            _emit(device=device, info="language " + ", ".join(f"{w}: {v or '-'}" for w, v in langs.items()))
         for k, (who, stream) in enumerate(tracks.items()):
             audio = _decode(job["ffmpeg"], job["src"], int(stream))
             total = max(0.1, len(audio) / SAMPLE_RATE)
             if len(audio) == 0 or float(abs(audio).max()) < 0.003:  # silent track (muted mic, Discord off)
                 _emit(progress=(k + 1) / n, stage=device)
                 continue
-            opts = dict(language=job.get("language"), beam_size=5, word_timestamps=True,
+            opts = dict(language=job.get("language") or langs.get(who), beam_size=5, word_timestamps=True,
                         condition_on_previous_text=False, temperature=[0.0, 0.2, 0.4])
             if _has_onnxruntime():
                 opts.update(vad_filter=True, vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200})

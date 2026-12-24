@@ -24,6 +24,7 @@ import subprocess
 import threading
 import time
 import tomllib
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,9 @@ APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
 OBS_EXE_NAME = "obs64.exe"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
+# default folders: "SCREEN REPLAY" in the Videos folder of the current Windows user (see resolve_path)
+DEFAULT_CLIPS_DIR = "%VIDEOS%/SCREEN REPLAY/Recordings"
+DEFAULT_EDITS_DIR = "%VIDEOS%/SCREEN REPLAY/Edited"
 USER_SETTINGS = APP_DIR / "settings.json"  # values changed from the GUI, applied on top of config.toml
 DISPLAY_SOURCE = "Replay Display"
 DESKTOP_AUDIO_SOURCE = "Replay Desktop Audio"
@@ -85,7 +89,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "replay": {
         "buffer_seconds": 1200,
         "ram_safety_factor": 1.3,
-        "clips_dir": "Recordings",
+        "clips_dir": DEFAULT_CLIPS_DIR,
         "keep_full_replay": False,
         "on_busy": "reject",
         "queue_timeout": 300,
@@ -93,7 +97,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ffmpeg_path": "ffmpeg/ffmpeg.exe",
     },
     "naming": {"clip": "{YYYY}.{MM}.{DD}_{hh}-{mm}_clip", "edited": "{YYYY}.{MM}.{DD}_{hh}-{mm}_edited"},
-    "gui": {"default_minutes": 5, "edits_dir": "Edited", "hotkey": "alt+f10", "theme": "dark",
+    "gui": {"default_minutes": 5, "edits_dir": DEFAULT_EDITS_DIR, "hotkey": "alt+f10", "theme": "dark",
             "precise_cut": True},
 }
 
@@ -167,8 +171,21 @@ def load_config(path: str | os.PathLike | None = None) -> dict:
             _deep_merge(cfg, json.loads(USER_SETTINGS.read_text(encoding="utf-8")))
         except (OSError, ValueError) as e:
             log.warning("Could not read %s: %s", USER_SETTINGS.name, e)
+    _keep_old_folders(cfg)
     _own_password(cfg)
     return cfg
+
+
+def _keep_old_folders(cfg: dict) -> None:
+    """Up to 1.0.3 the default folders were inside the program folder. If clips are already there and the
+    folders were never changed, they stay in use, so an update does not empty the gallery"""
+    old = {("replay", "clips_dir"): (DEFAULT_CLIPS_DIR, "Recordings"),
+           ("gui", "edits_dir"): (DEFAULT_EDITS_DIR, "Edited")}
+    if not any((APP_DIR / name).is_dir() and any((APP_DIR / name).iterdir()) for _, name in old.values()):
+        return
+    for (section, key), (default, name) in old.items():
+        if cfg[section][key] == default:
+            cfg[section][key] = name
 
 
 def _own_password(cfg: dict) -> None:
@@ -206,9 +223,36 @@ def app_exe(window: str) -> str:
     return window.rsplit(":", 1)[-1].replace("#3A", ":") if window else ""
 
 
+def videos_dir() -> Path:
+    """The Videos folder of the current user as Windows knows it: any account name, also when the folder was
+    moved to another drive or to OneDrive"""
+    if os.name == "nt":
+        try:
+            folder_id = (ctypes.c_ubyte * 16).from_buffer_copy(
+                uuid.UUID("18989B1D-99B5-455B-841C-AB7C74E4DDFC").bytes_le)  # FOLDERID_Videos
+            get = ctypes.windll.shell32.SHGetKnownFolderPath
+            get.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            get.restype = ctypes.c_long
+            free = ctypes.windll.ole32.CoTaskMemFree
+            free.argtypes, free.restype = [ctypes.c_void_p], None
+            out = ctypes.c_void_p()
+            hr = get(folder_id, 0, None, ctypes.byref(out))
+            path = ctypes.wstring_at(out.value) if hr == 0 and out.value else ""
+            free(out)
+            if path:
+                return Path(path)
+        except (OSError, AttributeError) as e:
+            log.warning("Could not get the Videos folder from Windows: %s", e)
+    return Path.home() / "Videos"
+
+
 def resolve_path(p: str | os.PathLike) -> Path:
-    """Supports ~ and %ENV% / $ENV variables; relative paths are relative to the program folder"""
-    p = Path(os.path.expandvars(os.path.expanduser(str(p))))
+    """Supports ~, %VIDEOS% (the user's Videos folder) and %ENV% / $ENV variables; relative paths are
+    relative to the program folder"""
+    p = str(p)
+    if p.upper().startswith("%VIDEOS%"):
+        p = str(videos_dir()) + p[len("%VIDEOS%"):]
+    p = Path(os.path.expandvars(os.path.expanduser(p)))
     return p if p.is_absolute() else (APP_DIR / p).resolve()
 
 
@@ -538,6 +582,50 @@ def _post_close(pid: int) -> int:
     except Exception as e:  # noqa: BLE001 - taskkill is tried right after
         log.debug("Could not post a close request: %s", e)
     return len(found)
+
+
+def _remove_tray_icon(pid: int) -> bool:
+    """Takes the tray icon of a Qt process (OBS) off the taskbar. The process itself does not notice: OBS keeps
+    its tray mode, so its window stays hidden. Returns True if an icon was removed"""
+    if os.name != "nt":
+        return False
+    from ctypes import wintypes
+
+    class NOTIFYICONDATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT), ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HANDLE),
+            ("szTip", wintypes.WCHAR * 128), ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256), ("uVersion", wintypes.UINT), ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD), ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wintypes.HANDLE),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATA)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [proc_type, wintypes.LPARAM]
+    found: list[int] = []
+
+    def _cb(hwnd, _lparam):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid:
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls, 128)
+            if "TrayIconMessageWindow" in cls.value:  # Qt's helper window that owns the icon (icon id 0)
+                found.append(hwnd)
+        return True
+
+    user32.EnumWindows(proc_type(_cb), 0)
+    removed = False
+    for hwnd in found:
+        data = NOTIFYICONDATA(cbSize=ctypes.sizeof(NOTIFYICONDATA), hWnd=hwnd, uID=0)
+        removed = bool(shell32.Shell_NotifyIconW(2, ctypes.byref(data))) or removed  # NIM_DELETE
+    return removed
 
 
 def even(x: float) -> int:
@@ -1138,9 +1226,30 @@ class ObsController:
         # safety net: if this program crashes or is killed, Windows closes OBS too
         if bind_to_program_lifetime(self._proc.pid):
             log.info("OBS is bound to the program lifetime (closes together with it)")
+        self._hide_tray_icon()
         time.sleep(1.5)
         if self._proc.poll() is not None:
             raise ObsError(f"OBS exited immediately with code {self._proc.returncode}")
+
+    def _hide_tray_icon(self) -> None:
+        """Keeps the icon of our OBS out of the tray while that OBS runs (user's choice: only the program's own
+        icon is shown). Checked often until the icon is gone, then rarely: OBS adds it again when Explorer restarts"""
+        proc = self._proc
+        if proc is None or os.name != "nt":
+            return
+
+        def _watch():
+            pause = 0.1
+            try:
+                while self._proc is proc and proc.poll() is None:
+                    if _remove_tray_icon(proc.pid):
+                        log.info("OBS icon removed from the tray")
+                        pause = 3.0
+                    time.sleep(pause)
+            except Exception as e:  # noqa: BLE001 - cosmetic only, must never disturb the recording
+                log.warning("Could not remove the OBS tray icon: %s", e)
+
+        threading.Thread(target=_watch, name="obs-tray", daemon=True).start()
 
     def _adopt_running_obs(self) -> bool:
         """If the running OBS is our portable copy (left over, e.g. after a crash), take ownership of it:

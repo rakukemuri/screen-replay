@@ -779,11 +779,11 @@ class SettingsPage(QWidget):
 
         g = self._section(tr("Speech recognition"),
                           tr("The model for subtitles in the editor. Runs on this PC, nothing is sent anywhere"))
-        # publisher first, size in the name, short hints (user asked); GigaAM on top
+        # publisher first, size in the name, only the number of languages under it (user asked); GigaAM on top
         descs = {"gigaam-v4": tr("Recommended for Russian, English is supported"),
-                 "large-v3-turbo": tr("99 languages, fast"),
-                 "large-v3": tr("99 languages, the most accurate"),
-                 "parakeet-v3": tr("25 languages incl. Russian")}
+                 "large-v3-turbo": tr("99 languages"),
+                 "large-v3": tr("99 languages"),
+                 "parakeet-v3": tr("25 languages")}
         order = ["gigaam-v4"] + [k for k in subtitles.MODELS if k != "gigaam-v4"]
         self.model_rows: dict[str, tuple] = {}
         self._model_jobs: dict = {}  # model -> cancel Event of a running download
@@ -957,6 +957,8 @@ class SettingsPage(QWidget):
             for f in frames:
                 f.setVisible(tab == key)
         self.page_title.setText(tr(self.TAB_TITLES[key]))
+        if key == "hotkeys":
+            self._refresh_models()  # the model can also be changed in the editor's subtitles menu
 
     def _row(self, grid: QGridLayout, label: str, hint: str, widget: QWidget, top: bool = False):
         """top: the label lines up with the first line of a two-line control (switch + slider under it)"""
@@ -1151,6 +1153,9 @@ class SettingsPage(QWidget):
                                     tr("Closes OBS and deletes the downloaded OBS folder. You can install it again"))
             self.obs_btn.setEnabled(True)
             self.obs_btn.setVisible(True)
+        self._refresh_models()
+
+    def _refresh_models(self):
         cur = oc.load_config().get("gui", {}).get("subs_model", subtitles.DEFAULT_MODEL)  # saved at once, not via Apply
         cur = cur if cur in subtitles.MODELS else subtitles.DEFAULT_MODEL
         for key, (state, btn, hint, desc) in self.model_rows.items():
@@ -1358,10 +1363,10 @@ class SettingsPage(QWidget):
                        "edited": self.name_edit.text().strip() or naming.DEFAULT_EDIT},
             "video": {"fps": int(self.fps.currentData()), "output_width": w, "output_height": h},
             "encoder": self._collect_encoder(),
-            "replay": {"clips_dir": self.clips_dir.text().strip() or "Recordings",
+            "replay": {"clips_dir": self.clips_dir.text().strip() or oc.DEFAULT_CLIPS_DIR,
                        "buffer_seconds": self.buffer.value() * 60,
                        "keep_full_replay": self.keep_full.isChecked()},
-            "gui": {"edits_dir": self.edits_dir.text().strip() or "Edited", "hotkey": hot,
+            "gui": {"edits_dir": self.edits_dir.text().strip() or oc.DEFAULT_EDITS_DIR, "hotkey": hot,
                     "default_minutes": self.def_min.value(), "precise_cut": self.precise_cut.isChecked()},
         }
 

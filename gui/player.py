@@ -1279,6 +1279,7 @@ class PlayerPage(QWidget):
         sb.addWidget(self.btn_subs_more)
         self.btn_subs_more.hide()  # the arrow is inside the button now
         self.subs_menu = QMenu(self.btn_subs)
+        self.subs_menu.setToolTipsVisible(True)
         self.subs_cues: list[subtitles.Cue] = []
         self.subs_on = False
         self.subs_busy = False
@@ -2051,14 +2052,29 @@ class PlayerPage(QWidget):
         ed = m.addAction(tr("Edit text…"), self._subs_edit)
         ed.setEnabled(bool(self.subs_cues) and not self.subs_busy)
         lang, srcs = self._subs_settings()
-        m.addSection(tr("Speech language"))
+        # only Whisper takes a language, the other models find it out themselves
+        fixed = subtitles.engine(self._subs_model()) != "whisper"
+        m.addSection(tr("Speech language (this model detects it itself)") if fixed else tr("Speech language"))
         grp = QActionGroup(m)
         for key, text in (("auto", tr("Detect automatically")), ("ru", tr("Russian")), ("en", tr("English"))):
             a = m.addAction(text)
             a.setCheckable(True)
-            a.setChecked(key == lang)
+            a.setChecked(key == ("auto" if fixed else lang))
+            a.setEnabled(not fixed)
             grp.addAction(a)
-            a.triggered.connect(lambda _=False, k=key: oc.save_user_settings({"gui": {"subs_lang": k}}))
+            a.triggered.connect(lambda _=False, k=key, t=text: self._subs_set_lang(k, t))
+        m.addSection(tr("Speech model"))
+        cur = self._subs_model()
+        grp = QActionGroup(m)
+        for key, info in subtitles.MODELS.items():
+            a = m.addAction(info["title"])
+            a.setCheckable(True)
+            a.setChecked(key == cur)
+            grp.addAction(a)
+            if not (subtitles.model_ready(key) and subtitles.installed(key)):  # greyed out (user asked)
+                a.setEnabled(False)
+                a.setToolTip(tr("Not downloaded. Download it in Settings > Advanced"))
+            a.triggered.connect(lambda _=False, k=key: self._subs_set_model(k))
         m.addSection(tr("Voices"))
         for role, text in (("mic", tr("Mic (me)")), ("discord", tr("Discord")), ("system", tr("System sound"))):
             a = m.addAction(text)
@@ -2066,6 +2082,35 @@ class PlayerPage(QWidget):
             a.setChecked(role in srcs)
             a.setEnabled(role in self.track_map)
             a.toggled.connect(lambda on, r=role: self._subs_source(r, on))
+
+    def _subs_set_lang(self, key: str, name: str):
+        """Like the model: ready subtitles stay until the user recognises again (they may be edited by hand)"""
+        if key == self._subs_settings()[0]:
+            return
+        oc.save_user_settings({"gui": {"subs_lang": key}})
+        if self.subs_busy:
+            self.toast.show_message(tr("Speech language: {name}, from the next recognition on").format(name=name), "info")
+        elif self.subs_cues:
+            self.toast.show_message(tr("Speech language: {name}. The current subtitles were not changed").format(name=name),
+                                    "info", tr("Recognise again"), self._subs_run)
+
+    @staticmethod
+    def _subs_model() -> str:
+        key = oc.load_config().get("gui", {}).get("subs_model")
+        return key if key in subtitles.MODELS else subtitles.DEFAULT_MODEL
+
+    def _subs_set_model(self, key: str):
+        """Same setting as Settings > Advanced. Ready subtitles stay (they may be edited by hand), so
+        recognising again is offered, not started"""
+        if key == self._subs_model():
+            return
+        oc.save_user_settings({"gui": {"subs_model": key}})
+        name = subtitles.MODELS[key]["title"]
+        if self.subs_busy:
+            self.toast.show_message(tr("{name} will be used for the next recognition").format(name=name), "info")
+        elif self.subs_cues:
+            self.toast.show_message(tr("{name} selected. The current subtitles were not changed").format(name=name),
+                                    "info", tr("Recognise again"), self._subs_run)
 
     def _subs_source(self, role: str, on: bool):
         _, srcs = self._subs_settings()
@@ -2086,7 +2131,7 @@ class PlayerPage(QWidget):
         if not tracks:
             self.toast.show_message(tr("Turn on at least one source: Mic, Discord or System sound"), "warn")
             return
-        subtitles.set_model(oc.load_config().get("gui", {}).get("subs_model"))  # Settings > Advanced
+        subtitles.set_model(self._subs_model())
         key = subtitles.current_model()
         if not subtitles.installed(key) or not subtitles.model_ready(key):
             m = subtitles.MODELS[key]

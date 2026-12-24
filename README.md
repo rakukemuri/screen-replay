@@ -64,7 +64,7 @@ For developers or if you prefer not to use the installer
 3. The app asks for OBS: open **Settings → Advanced → Components** and press **Install**. It downloads portable OBS Studio from the [official GitHub releases](https://github.com/obsproject/obs-studio/releases) into the program folder. An OBS you already have installed is not touched
 4. The replay buffer starts by itself. Press **Alt+F10** to save a clip (the hotkey can be changed in Settings)
 
-Clips go to `Recordings` and edits to `Edited` inside the program folder. Both can be changed in Settings
+Clips go to `Videos\SCREEN REPLAY\Recordings` and edits to `Videos\SCREEN REPLAY\Edited` in your user folder. Both can be changed in Settings
 
 ### Manual OBS install
 
