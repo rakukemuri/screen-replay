@@ -1,0 +1,26 @@
+# Copies the notes from CHANGELOG.md into the releases already published
+name: Release notes
+
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md]
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update releases
+        run: |
+          tags=$(gh release list --limit 100 --json tagName --jq '.[].tagName')
+          for tag in $tags; do
+            if bash .github/release_notes.sh "${tag#v}" > notes.md; then
+              gh release edit "$tag" --notes-file notes.md
+            fi
+          done
