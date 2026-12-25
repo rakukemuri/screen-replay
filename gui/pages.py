@@ -5,7 +5,7 @@ import copy
 import logging
 import os
 
-from PySide6.QtCore import QRect, Qt, Signal
+from PySide6.QtCore import QRect, Qt, QThreadPool, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QKeySequenceEdit, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
@@ -74,6 +74,7 @@ class HomePage(QWidget):
     openRequested = Signal(object)
     showLibrary = Signal()
     displayChanged = Signal(int)
+    _chips_now: list | None = None  # what the status chips show
 
     def __init__(self, store: LibraryStore, cfg: dict):
         super().__init__()
@@ -405,9 +406,13 @@ class HomePage(QWidget):
     def apply_config(self, cfg: dict):
         self.cfg = cfg
         buf = max(1, int(cfg["replay"]["buffer_seconds"]) // 60)
+        picked = self.minutes.value() if self.minutes.property("touched") else int(cfg["gui"].get("default_minutes", 5))
+        if self.minutes.property("touched") and picked == self._btn_minutes["max"]:
+            picked = buf  # "whole buffer" stays the whole buffer
+        self.minutes.blockSignals(True)  # only a click of the user counts as a pick
         self.minutes.setMaximum(buf)
-        if not self.minutes.property("touched"):
-            self.minutes.setValue(min(buf, int(cfg["gui"].get("default_minutes", 5))))
+        self.minutes.setValue(min(buf, picked))
+        self.minutes.blockSignals(False)
         self._btn_minutes["max"] = buf
         self.minute_btns["max"].setText(tr("{m} min").format(m=buf))
         for slot in ("1", "5"):
@@ -419,15 +424,17 @@ class HomePage(QWidget):
             self.compose()  # the hotkey was set or cleared: swap the badge and the hint
         self._hk_shown = bool(key)
         self.hotkey_hint.setText(tr("Hotkey: {key}  ·  saves the selected length from anywhere").format(key=hk.pretty_hotkey(key))
-                                 if key else tr("No hotkey set (Settings → Hotkeys)"))
+                                 if key else tr("No hotkey set (Advanced → Save hotkey)"))
         self._select_display(int(cfg["capture"].get("monitor", 0)))
 
     def _sync_chips(self, v, touch=True):
         if touch:
             self.minutes.setProperty("touched", True)
         self.big_min.setText(str(v))
+        self.minute_group.setExclusive(False)  # or the last button cannot be unchecked when none fits the length
         for slot, b in self.minute_btns.items():
             b.setChecked(self._btn_minutes[slot] == v and (slot == "max" or v < self._btn_minutes["max"]))
+        self.minute_group.setExclusive(True)
 
     def selected_minutes(self) -> float:
         return float(self.minutes.value())
@@ -472,13 +479,6 @@ class HomePage(QWidget):
         line2 = (tr("RAM ≈ {gb} GB of {ram} GB").format(gb=gb_s, ram=f"{ram / 1024:.0f}") if ram
                  else tr("RAM ≈ {gb} GB").format(gb=gb_s))
         self.hero_sub.setText(tr("Keep {buf} min").format(buf=buf) + "\n" + line2)
-        for lay in (self.chips, self.audio_chips):
-            while lay.count():
-                w = lay.takeAt(0).widget()
-                if w:
-                    w.hide()
-                    w.setParent(None)
-                    w.deleteLater()
         cap = cfg["capture"]
         chips = []  # (kind, icon, text, tooltip): on = recorded (green), off = not recorded (dashed, muted)
         if ctrl.output_size:
@@ -489,8 +489,19 @@ class HomePage(QWidget):
                       tr("Desktop audio on") if sysa else tr("Desktop audio off")))
         chips.append(("on" if mic else "off", "mic" if mic else "mic_off", tr("Mic"),
                       tr("Mic on") if mic else tr("Mic off")))
-        chips.append(("on" if disc else "off", "discord", "Discord",
-                      tr("Discord on its own track") if disc else tr("Discord is not recorded separately")))
+        app = oc.app_name(str(cap.get("discord_app") or oc.DISCORD_WINDOW))
+        tip = tr("Discord on its own track") if disc else tr("Discord is not recorded separately")
+        chips.append(("on" if disc else "off", "discord", app, tip.replace("Discord", app)))
+        if chips == self._chips_now:
+            return
+        self._chips_now = chips
+        for lay in (self.chips, self.audio_chips):
+            while lay.count():
+                w = lay.takeAt(0).widget()
+                if w:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
         audio = []
         roles = iter(("system", "mic", "discord"))
         self.level_chips = {}  # role -> chip, its fill shows the live sound level of the source
@@ -637,6 +648,8 @@ class SettingsPage(QWidget):
         self.meters: dict[str, LevelSlider] = {r: LevelSlider(100, 200) for r in ("system", "mic", "discord")}
         self.level_source = None  # callable(role) -> float | None, set by the main window
         self.volume_preview = None  # callable(role, percent), set by the main window: changes OBS volume live
+        self._volume_pool = QThreadPool(self)  # one at a time: the last position of the slider must win
+        self._volume_pool.setMaxThreadCount(1)
         self.vol_labels: dict[str, QLabel] = {}
         for role, sl in self.meters.items():
             sl.setToolTip(tr("Recording volume, 0–200 %. The bar inside shows the live level. Double-click resets"))
@@ -811,7 +824,8 @@ class SettingsPage(QWidget):
         self.dirty_label = QLabel("")
         self.dirty_label.setObjectName("muted")
         self.btn_discard = QPushButton(tr("Discard"))
-        self.btn_discard.clicked.connect(lambda: self.load(self.cfg))
+        # from the file: the theme, the style and the language are saved at once, without Apply
+        self.btn_discard.clicked.connect(lambda: self.load(oc.load_config()))
         self.btn_apply = QPushButton(tr("Apply"))
         self.btn_apply.setObjectName("primary")
         self.btn_apply.setMinimumWidth(110)
@@ -897,7 +911,7 @@ class SettingsPage(QWidget):
     def _volume_changed(self, role: str, v: int):
         self.vol_labels[role].setText(f"{v}%")
         if self.volume_preview and not self._loading:
-            run_bg(self.volume_preview, role, v)
+            run_bg(self.volume_preview, role, v, pool=self._volume_pool)
         self._dirty()
 
     def _stack(self, a: QWidget, b: QWidget) -> QWidget:
@@ -1013,11 +1027,14 @@ class SettingsPage(QWidget):
         self.lang_seg.set_value(gui.get("language", "en"))
         if self.display.count() == 0:
             self.set_displays(None)
-        self._select(self.display, int(cap.get("monitor", 0)))
+        self._ensure_display(int(cap.get("monitor", 0)))
         self._select(self.method, str(cap.get("method", "wgc")).lower())
         self._fill_fps(int(v["fps"]))
         want = (int(v["output_width"]), int(v["output_height"]))
-        i = next((k for k, (_, w, h) in enumerate(RESOLUTIONS) if (w, h) == want), 1)
+        i = next((k for k, (_, w, h) in enumerate(RESOLUTIONS) if (w, h) == want), len(RESOLUTIONS))
+        self.res.removeItem(len(RESOLUTIONS))
+        if i == len(RESOLUTIONS):  # another size from config.toml stays until a new one is picked
+            self.res.addItem(f"{want[0]}x{want[1]}", want)
         self.res.setCurrentIndex(i)
         self.cursor.setChecked(bool(cap["capture_cursor"]))
         self.desk_on.setChecked(bool(cap["desktop_audio"]))
@@ -1060,7 +1077,7 @@ class SettingsPage(QWidget):
             sl.setValue(int(cap.get(f"{role}_volume", 100)))
             self.vol_labels[role].setText(f"{sl.value()}%")
             if self.volume_preview:  # discard puts OBS back to the saved volume
-                run_bg(self.volume_preview, role, sl.value())
+                run_bg(self.volume_preview, role, sl.value(), pool=self._volume_pool)
         nm = cfg.get("naming", {})
         self.name_clip.setText(nm.get("clip", naming.DEFAULT_CLIP))
         self.name_edit.setText(nm.get("edited", naming.DEFAULT_EDIT))
@@ -1075,6 +1092,12 @@ class SettingsPage(QWidget):
         i = combo.findData(data)
         if i >= 0:
             combo.setCurrentIndex(i)
+
+    def _ensure_display(self, idx: int):
+        """A display that is switched off now stays selected: Apply must not quietly change it to the main one"""
+        if self.display.findData(idx) < 0:
+            self.display.addItem(tr("{n}.  not connected").format(n=idx), idx)
+        self._select(self.display, idx)
 
     def _ensure_device(self, combo: QComboBox, dev_id: str):
         if combo.findData(dev_id) < 0:
@@ -1290,15 +1313,19 @@ class SettingsPage(QWidget):
             text = tr("The list follows the refresh rate of the display")
         self.fps_hint.setText(text)
 
-    def set_displays(self, names: list[str] | None):
+    def set_displays(self, names: list[str] | None, place: int | None = None):
+        """place = number of the saved display in this list, when the displays have changed places it is another one"""
         was = self._loading
         self._loading = True
         self._obs_displays = names
-        cur = self.display.currentData()
+        cur, saved = self.display.currentData(), int(self.cfg["capture"].get("monitor", 0))
+        if place is not None and place != saved:
+            self.cfg["capture"]["monitor"] = self._baseline["capture"]["monitor"] = place
+            cur = place if cur == saved else cur
         self.display.clear()
         for idx, text in display_items(None, names):
             self.display.addItem(text, idx)
-        self._select(self.display, cur if cur is not None else int(self.cfg["capture"].get("monitor", 0)))
+        self._ensure_display(cur if cur is not None else int(self.cfg["capture"].get("monitor", 0)))
         self._fill_fps()
         self._loading = was
 
@@ -1339,6 +1366,14 @@ class SettingsPage(QWidget):
         self.dirty_label.setText(tr("You have unsaved changes") if d else tr("All changes saved"))
         self.saved_icon.setPixmap(th.theme.icon("check" if not d else "rename", "ok" if not d else "warn", 16).pixmap(16, 16))
 
+    @staticmethod
+    def _folder_text(edit: QLineEdit, saved: str, default: str) -> str:
+        """The same folder keeps its saved form (%VIDEOS% follows the Videos folder when it is moved)"""
+        text = edit.text().strip()
+        if not text:
+            return default
+        return str(saved) if text == str(oc.resolve_path(saved)) else text
+
     def _hotkey_text(self) -> str:
         return self.hotkey.combo
 
@@ -1363,10 +1398,11 @@ class SettingsPage(QWidget):
                        "edited": self.name_edit.text().strip() or naming.DEFAULT_EDIT},
             "video": {"fps": int(self.fps.currentData()), "output_width": w, "output_height": h},
             "encoder": self._collect_encoder(),
-            "replay": {"clips_dir": self.clips_dir.text().strip() or oc.DEFAULT_CLIPS_DIR,
+            "replay": {"clips_dir": self._folder_text(self.clips_dir, self.cfg["replay"]["clips_dir"], oc.DEFAULT_CLIPS_DIR),
                        "buffer_seconds": self.buffer.value() * 60,
                        "keep_full_replay": self.keep_full.isChecked()},
-            "gui": {"edits_dir": self.edits_dir.text().strip() or oc.DEFAULT_EDITS_DIR, "hotkey": hot,
+            "gui": {"edits_dir": self._folder_text(self.edits_dir, self.cfg["gui"]["edits_dir"], oc.DEFAULT_EDITS_DIR),
+                    "hotkey": hot,
                     "default_minutes": self.def_min.value(), "precise_cut": self.precise_cut.isChecked()},
         }
 

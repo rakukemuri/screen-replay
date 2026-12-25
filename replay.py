@@ -10,7 +10,9 @@ save_last_ex() returns a detailed SaveResult (including whether the buffer was s
 """
 from __future__ import annotations
 
+import itertools
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -45,6 +47,12 @@ class SaveResult:
 
 _save_lock = threading.Lock()
 _ffmpeg_cache: str | None = None
+PART = ".part"  # a clip gets its real name only when it is complete, so the gallery never shows a half-written one
+_raw_files: list[Path] = []  # full buffer files in work: the gallery must not open them, or they cannot be deleted
+
+
+def in_progress(path: Path) -> bool:
+    return path in _raw_files
 
 
 def save_last(seconds: float, *, controller: oc.ObsController | None = None) -> str:
@@ -72,23 +80,34 @@ def save_last_ex(seconds: float, *, controller: oc.ObsController | None = None) 
 
 
 def _do_save(ctrl: oc.ObsController, seconds: float) -> SaveResult:
-    rp = ctrl.cfg["replay"]
-    timeout = float(rp.get("save_timeout", 30))
+    timeout = float(ctrl.cfg["replay"].get("save_timeout", 30))
     started = datetime.now()
 
     try:
         ctrl.ensure_connected()
         if not ctrl.replay_buffer_active():
             raise ReplayError("Replay buffer is not active - nothing to save")
+        if not ctrl.clips_dir.is_dir():  # deleted, or its drive was unplugged: OBS could not write the file
+            ctrl.set_output_dir(oc.clips_dir(ctrl.cfg))
         prev = ctrl.last_replay_path()
         ctrl.replay_saved.clear()
         ctrl.last_saved_event_path = None
         log.info("Saving OBS replay buffer ...")
         ctrl.save_replay_buffer()
-        raw = _wait_for_replay_file(ctrl, prev, timeout)
-    except oc.ObsError as e:
+        raw = _wait_for_replay_file(ctrl, prev, timeout, started.timestamp())
+    except (oc.ObsError, oc.OBSSDKRequestError) as e:
         raise ReplayError(str(e)) from e
 
+    _raw_files.append(raw)
+    try:
+        return _cut(ctrl, raw, seconds, started, timeout)
+    finally:
+        _raw_files.remove(raw)
+
+
+def _cut(ctrl: oc.ObsController, raw: Path, seconds: float, started: datetime, timeout: float) -> SaveResult:
+    """The clip out of the full buffer file written by OBS"""
+    rp = ctrl.cfg["replay"]
     _wait_file_stable(raw, timeout)
     ffmpeg = find_ffmpeg(ctrl.cfg)
     duration = probe_duration(ffmpeg, raw)
@@ -98,31 +117,31 @@ def _do_save(ctrl: oc.ObsController, seconds: float) -> SaveResult:
     truncated = duration is not None and seconds > duration + 1.0
     saved = duration if take_all and duration else seconds
 
-    # OBS keeps its output folder until the buffer restarts, so a new folder chosen in Settings
-    # is applied here without interrupting the recording
-    out_dir = oc.resolve_path(rp.get("clips_dir", raw.parent))
+    # OBS may still write to another folder (see set_output_dir), the clip goes to the one from Settings
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = oc.clips_dir(ctrl.cfg)
     except OSError:
         out_dir = raw.parent
     name = naming.render(ctrl.cfg.get("naming", {}).get("clip", naming.DEFAULT_CLIP), started, saved)
     out = _unique(out_dir / f"{name}.mp4")
+    part = out.with_name(out.name + PART)
 
     try:
-        if take_all:
-            if keep_full:
-                shutil.copy2(raw, out)
+        if not (take_all and not keep_full and _rename(raw, out)):
+            if take_all:
+                shutil.copy2(raw, part)
             else:
-                shutil.move(str(raw), str(out))  # os.replace fails when the clips folder is on another drive
-        else:
-            _trim(ffmpeg, raw, out, seconds)
+                _trim(ffmpeg, raw, part, seconds)
+            publish(part, out)
             if not keep_full:
-                try:
-                    raw.unlink()
-                except OSError as e:
-                    log.warning("Could not delete the full buffer file %s: %s", raw, e)
+                _delete(raw)
     except OSError as e:
         raise ReplayError(f"Could not write the clip to {out_dir} ({e}). Full buffer: {raw}") from e
+    finally:
+        try:
+            part.unlink(missing_ok=True)  # what a failed attempt left
+        except OSError as e:
+            log.warning("Could not delete %s: %s", part, e)
 
     if truncated:
         msg = (f"Requested {_fmt_duration(seconds)}, but the buffer only had {_fmt_duration(saved)} - "
@@ -134,9 +153,75 @@ def _do_save(ctrl: oc.ObsController, seconds: float) -> SaveResult:
     return SaveResult(path=out, requested_seconds=seconds, saved_seconds=saved, truncated=truncated, message=msg)
 
 
-def _wait_for_replay_file(ctrl: oc.ObsController, prev: str | None, timeout: float) -> Path:
+def _rename(raw: Path, out: Path) -> bool:
+    """False: the file has to be copied (the clips folder is on another drive, or another program holds the file)"""
+    for left in range(9, -1, -1):
+        try:
+            os.replace(raw, out)
+            return True
+        except PermissionError:  # an antivirus looks at the new file
+            if not left:
+                return False
+            time.sleep(0.3)
+        except OSError:
+            return False
+    return False
+
+
+def publish(part: Path, out: Path) -> None:
+    """A complete clip gets its real name. If an antivirus holds the new file for long, it is copied"""
+    if not _rename(part, out):
+        shutil.copyfile(part, out)
+
+
+def _delete(raw: Path) -> None:
+    """The full buffer is up to several GB, so it must not stay when another program holds it for a moment"""
+    def tries(n: int) -> OSError | None:
+        for left in range(n - 1, -1, -1):
+            try:
+                raw.unlink(missing_ok=True)
+                return None
+            except OSError as e:
+                if not left:
+                    return e
+                time.sleep(1)
+        return None
+
+    def later():
+        error = tries(60)
+        _raw_files.remove(raw)
+        if error is not None:
+            log.warning("Could not delete the full buffer file %s: %s", raw, error)
+
+    if tries(1) is not None:
+        _raw_files.append(raw)
+        threading.Thread(target=later, name="delete-raw", daemon=True).start()
+
+
+def _written_since(folder: Path, since: float) -> int:
+    """Size of the buffer files OBS has written to the folder since that moment (it names them "Replay ...")"""
+    size = 0
+    try:
+        for p in folder.glob("Replay*"):
+            st = p.stat()  # not DirEntry.stat(): Windows updates the folder's own data only when the file is closed
+            if max(st.st_mtime, st.st_ctime) >= since - 2:
+                size += st.st_size
+    except OSError:
+        pass
+    return size
+
+
+def _wait_for_replay_file(ctrl: oc.ObsController, prev: str | None, timeout: float, since: float) -> Path:
+    """OBS reports the file only after writing all of it. A long buffer on a hard disk takes minutes, so the timeout
+    counts from the moment the file stopped growing"""
     deadline = time.monotonic() + timeout
+    size, look_at = 0, 0.0
     while time.monotonic() < deadline:
+        if time.monotonic() >= look_at:
+            look_at = time.monotonic() + 2
+            now = _written_since(ctrl.clips_dir, since)
+            if now > size:
+                size, deadline = now, time.monotonic() + timeout
         if ctrl.replay_saved.is_set() and ctrl.last_saved_event_path:
             p = Path(ctrl.last_saved_event_path)
             if str(p) != prev and p.exists():
@@ -187,6 +272,7 @@ def find_ffmpeg(cfg: dict) -> str:
 
 
 FFMPEG_TIMEOUT = 300  # s: a hung ffmpeg must not hold the save lock forever
+SLOW_DISK = 8_000_000  # bytes/s: cutting reads and writes the clip twice, so big files get more time than that
 
 
 def _run(args: list[str], timeout: float = FFMPEG_TIMEOUT) -> subprocess.CompletedProcess:
@@ -217,10 +303,10 @@ def _trim(ffmpeg: str, src: Path, dst: Path, seconds: float) -> None:
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-sseof", f"-{seconds:.3f}", "-i", str(src),
         "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero",
-        "-movflags", "+faststart", str(dst),
+        "-movflags", "+faststart", "-f", "mp4", str(dst),
     ]
     log.info("Trimming to the last %s without re-encoding ...", _fmt_duration(seconds))
-    res = _run(args)
+    res = _run(args, max(FFMPEG_TIMEOUT, src.stat().st_size / SLOW_DISK))
     if res.returncode != 0 or not dst.exists():
         tail = res.stderr.decode("utf-8", errors="ignore").strip()[-800:]
         raise ReplayError(f"ffmpeg failed to trim the file (code {res.returncode}). Full buffer: {src}\n{tail}")
@@ -229,7 +315,7 @@ def _trim(ffmpeg: str, src: Path, dst: Path, seconds: float) -> None:
 def _unique(path: Path) -> Path:
     if not path.exists():
         return path
-    for i in range(2, 1000):
+    for i in itertools.count(2):
         p = path.with_name(f"{path.stem}_{i}{path.suffix}")
         if not p.exists():
             return p

@@ -106,6 +106,7 @@ class GlobalHotkey:
         self.callback = callback
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self.paused = False  # a new combination is being recorded in Settings
         self.ok = False
 
     def start(self) -> bool:
@@ -139,7 +140,7 @@ class GlobalHotkey:
                     any(down(v) for v in vks) for bit, vks in MOD_VKS.items() if self._mods & bit)
             except Exception:
                 now = False
-            if now and not was:
+            if now and not was and not self.paused:
                 try:
                     self.callback()
                 except Exception as e:

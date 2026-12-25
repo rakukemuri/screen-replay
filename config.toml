@@ -10,7 +10,7 @@ connect_timeout = 30           # seconds to wait for obs-websocket
 [websocket]
 host = "127.0.0.1"
 port = 4455
-password = "ChangeMe_Replay_4455"   # change this to your own
+password = "ChangeMe_Replay_4455"   # not used as is: the first start makes a random one, [websocket] in settings.json
 
 [capture]
 monitor = 0                    # 0 = primary monitor, 1..N = monitor number in the OBS list

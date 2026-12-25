@@ -107,24 +107,47 @@ def thumbnail(src: Path, dst: Path, at: float = 1.0, width: int = 480) -> bool:
     return dst.exists()
 
 
-def sprite(src: Path, dst: Path, duration: float, frames: int = 24, width: int = 320) -> bool:
+def sprite_count(duration: float, frames: int = 24) -> int:
+    """How many frames the hover strip has: a short clip gets fewer of them"""
+    return max(2, min(frames, int(duration) + 1))
+
+
+def _keyframe_gap(src: Path, at: float) -> float:
+    """Seconds between `at` and the keyframe before it"""
+    proc = _popen([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-noaccurate_seek", "-ss", f"{at:.2f}",
+                   "-i", str(src), "-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-f", "framecrc", "-"],
+                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    out, _ = _communicate(proc, 30)
+    m = re.search(rb"#tb 0: (\d+)/(\d+).*\n0,\s*-?\d+,\s*(-?\d+),", out, re.DOTALL)
+    return -int(m.group(3)) * int(m.group(1)) / int(m.group(2)) if m else at
+
+
+def sprite(src: Path, dst: Path, duration: float, frames: int = 24, width: int = 320, exact: bool = False) -> bool:
     """Horizontal strip of `frames` evenly spaced frames for hover scrubbing in the gallery.
     One ffmpeg process with a fast seek per frame, so it does not decode the whole video"""
     if duration <= 0:
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    frames = max(2, min(frames, int(duration) + 1))
+    frames = sprite_count(duration, frames)
+    # every input has a decoder of its own: with all CPU threads in each, a 4K clip took gigabytes of memory.
+    # In a long clip the keyframe before the moment is close enough, and only that one frame is decoded
+    step = duration / frames
+    quick = not exact and step >= 5 and _keyframe_gap(src, duration * 0.9) <= step
+    decode = ["-threads", "1"] + (["-skip_frame", "nokey", "-noaccurate_seek"] if quick else [])
     args = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y"]
     for i in range(frames):
         t = min(duration - 0.3, (i + 0.5) * duration / frames)
-        args += ["-ss", f"{max(t, 0):.2f}", "-i", str(src)]
-    chains = [f"[{i}:v:0]trim=end_frame=1,scale={width}:-2,setsar=1,format=yuvj420p[f{i}]" for i in range(frames)]
+        args += [*decode, "-ss", f"{max(t, 0):.2f}", "-i", str(src)]
+    chains = [f"[{i}:v:0]trim=end_frame=1,setpts=0,scale={width}:-2,setsar=1,format=yuvj420p[f{i}]"
+              for i in range(frames)]
     chains.append("".join(f"[f{i}]" for i in range(frames)) + f"hstack=inputs={frames}[out]")
     args += ["-filter_complex", ";".join(chains), "-map", "[out]", "-frames:v", "1", "-q:v", "5", str(dst)]
     proc = _popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     _, err = _communicate(proc, 180)
     if proc.returncode != 0:
         log.debug("sprite failed for %s: %s", src.name, err.decode("utf-8", "ignore")[-300:])
+    if quick and not dst.exists():
+        return sprite(src, dst, duration, frames, width, exact=True)
     return dst.exists()
 
 
@@ -211,11 +234,24 @@ def export_clip(src: Path, dst: Path, start: float, end: float, crop: Crop | Non
     """preset: "original" (quality of the recording), "1080p" / "720p" (height capped, no upscale, 10 / 5 Mbit/s)
     or "discord" (fits DISCORD_LIMIT: bitrate from the duration, re-encoded smaller if it still comes out bigger).
     src_kbps = the source's bitrate: the bitrate is never raised above it"""
-    if preset == "original":
-        return _export(src, dst, start, end, crop, precise, progress, cancel, mix, subs, preset)
-    kbps = video_kbps(preset, end - start, src_kbps)
-    if preset != "discord":
-        return _export(src, dst, start, end, crop, precise, progress, cancel, mix, subs, preset, kbps)
+    dst = Path(dst)
+    part = dst.with_name(dst.name + replay.PART)  # the gallery never shows a half-written clip
+    try:
+        kbps = 0 if preset == "original" else video_kbps(preset, end - start, src_kbps)
+        args = (src, part, start, end, crop, precise, progress, cancel, mix, subs, preset, kbps)
+        if preset == "discord":
+            _export_discord(*args, src_kbps)
+        else:
+            _export(*args)
+        replay.publish(part, dst)
+    finally:
+        _unlink(part)  # failed or cancelled
+    return dst
+
+
+def _export_discord(src: Path, dst: Path, start: float, end: float, crop: Crop | None, precise: bool,
+                    progress: Callable[[float], None] | None, cancel: threading.Event | None,
+                    mix: dict[int, float] | None, subs: Path | None, preset: str, kbps: int, src_kbps: int) -> None:
     info = probe(src)
     w, h = (crop.even().w, crop.even().h) if crop else (info.width, info.height)
     grown = False
@@ -236,22 +272,22 @@ def export_clip(src: Path, dst: Path, start: float, end: float, crop: Crop | Non
             more = int(kbps * DISCORD_LIMIT / size * 0.92)
             kbps = min(more, src_kbps) if src_kbps else more
             log.info("Discord export is only %s, re-encoding at %d kbit/s", human_size(size), kbps)
-            keep = dst.with_suffix(".keep.mp4")
-            dst.replace(keep)
+            keep, fits = dst.with_name(dst.name + ".keep"), False
+            oc.replace_file(dst, keep)
             try:
                 plan = discord_plan(kbps, w, h, info.fps)
                 _export(src, dst, start, end, crop, precise, progress, cancel, mix, subs, preset, kbps, plan)
-                if dst.stat().st_size <= DISCORD_LIMIT:
-                    _unlink(keep)
-                    return dst
+                fits = dst.stat().st_size <= DISCORD_LIMIT
             except ExportCancelled:
                 _unlink(keep)  # cancelled means no file, also not the one from the first pass
                 raise
             except Exception as e:  # noqa: BLE001
                 log.info("Bigger Discord pass failed: %s", e)
-            keep.replace(dst)
-            return dst
-        return dst
+            if fits:
+                _unlink(keep)
+            else:
+                oc.replace_file(keep, dst)
+        return
     raise RuntimeError("Discord export stays over the size limit")
 
 
@@ -279,14 +315,14 @@ def _export(src: Path, dst: Path, start: float, end: float, crop: Crop | None = 
     src, dst = Path(src).absolute(), Path(dst).absolute()  # ffmpeg may run in another folder (subtitles)
     dst.parent.mkdir(parents=True, exist_ok=True)
     duration = max(0.05, end - start)
+    run = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-nostats", "-progress", "pipe:1"]
     def mkbase(hw: list[str] = ()) -> list[str]:
-        return [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-nostats", "-progress", "pipe:1",
-                *hw, "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{duration:.3f}"]
+        return [*run, *hw, "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{duration:.3f}"]
     base = mkbase()
     cwd = None
     if crop is None and not precise and not mix and subs is None and preset == "original":
         attempts = [base + ["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero",
-                            "-movflags", "+faststart", str(dst)]]
+                            "-movflags", "+faststart", "-f", "mp4", str(dst)]]
     else:
         graph = []
         vmap, amap = "0:v:0", "0:a?"
@@ -342,7 +378,8 @@ def _export(src: Path, dst: Path, start: float, end: float, crop: Crop | None = 
         common = (["-filter_complex", ";".join(graph)] if graph else []) + ["-map", vmap, "-map", amap]
         if mix:
             common += ["-metadata:s:a:0", "title=Mix"]
-        tail = ["-c:a", "aac", "-b:a", f"{_AUDIO_KBPS.get(preset, 192)}k", "-movflags", "+faststart", str(dst)]
+        tail = ["-c:a", "aac", "-b:a", f"{_AUDIO_KBPS.get(preset, 192)}k", "-movflags", "+faststart",
+                "-f", "mp4", str(dst)]
         if preset in _HEIGHT or preset == "discord":
             # user: best quality per MB, speed matters less -> slowest NVENC preset, two passes, look-ahead,
             # adaptive quantization and B-frames as references (all plain H.264 High, plays everywhere)
@@ -387,6 +424,14 @@ def _export(src: Path, dst: Path, start: float, end: float, crop: Crop | None = 
                    + (["-metadata:s:a:0", "title=Mix"] if mix else []) + (["-r", str(rfps)] if rfps else []))
         if GPU_DECODE:
             attempts.insert(0, gpu + (same or ["-c:v", "h264_nvenc"] + nv) + tail)
+        if mix and crop is None and subs is None and not precise and preset == "original":
+            # only the sound is new: the picture is copied from the keyframe on. The sound has its own input, so that
+            # it also starts at the keyframe and ends together with the picture
+            seek = ["-noaccurate_seek", "-ss", f"{start:.3f}"]
+            sound = ";".join(graph).replace("[0:a:", "[1:a:").replace("[aout]", f",atrim=end={duration:.3f}[aout]")
+            attempts.insert(0, [*run, *seek, "-t", f"{duration:.3f}", "-i", str(src), *seek, "-i", str(src),
+                                "-filter_complex", sound, "-map", "0:v:0", "-map", "[aout]", "-metadata:s:a:0", "title=Mix",
+                                "-c:v", "copy", "-avoid_negative_ts", "make_zero", *tail])
     last_err = ""
     for i, args in enumerate(attempts):
         if cancel and cancel.is_set():

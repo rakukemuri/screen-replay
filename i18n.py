@@ -75,6 +75,7 @@ RU: dict[str, str] = {
     # home
     "Display to record": "Какой экран записывать",
     "Primary display": "Основной экран",
+    "{n}.  not connected": "{n}.  не подключён",
     "(primary)": "(основной)",
     "Save the last": "Записать последние",
     " min": " мин",
@@ -85,7 +86,7 @@ RU: dict[str, str] = {
     "Saved clips will appear here": "Здесь появятся сохранённые клипы",
     "Hotkey: {key}  ·  saves the selected length from anywhere":
         "Горячая клавиша: {key}  ·  сохраняет выбранную длину откуда угодно",
-    "No hotkey set (Settings → Hotkeys)": "Горячая клавиша не задана (Настройки → Горячие клавиши)",
+    "No hotkey set (Advanced → Save hotkey)": "Горячая клавиша не задана (Дополнительно → Клавиша сохранения)",
     "Starting OBS…": "Запускаю OBS…",
     "OBS is running, connecting…": "OBS запущен, подключаюсь…",
     "Connected, replay buffer is paused": "Подключено, буфер на паузе",
@@ -287,7 +288,20 @@ RU: dict[str, str] = {
     "All changes saved": "Все изменения сохранены",
     "Hotkey not supported: {e}": "Такая клавиша не поддерживается: {e}",
 
+    "←/→ seek 5 s, Shift+←/→ 1 s": "←/→ перемотка на 5 с, Shift+←/→ на 1 с",
+    "The clip is still loading": "Клип ещё загружается",
+    "Export failed: {e}": "Экспорт не удался: {e}",
+    "{name} is not there any more": "Файла {name} больше нет",
+    "Clips cannot be saved to {folder}: {e}": "В папку {folder} нельзя сохранять клипы: {e}",
+    "Folder {folder} is not available now, clips go to {other}":
+        "Папка {folder} сейчас недоступна, клипы сохраняются в {other}",
+    "Could not save the settings: {e}": "Не удалось сохранить настройки: {e}",
     # library
+    "%d %b %Y, %H:%M": "%d.%m.%Y, %H:%M",
+    "KB": "КБ",
+    "B": "Б",
+    "reading…": "чтение…",
+    "cannot be read": "не читается",
     "EDITED": "ИЗМЕНЁН",
     "Show in folder": "Показать в папке",
     "Folder": "Папка",
@@ -495,6 +509,9 @@ ERRORS_RU: list[tuple[str, str]] = [
     (r"OBS files are still in use, close OBS and try again", "Файлы OBS ещё заняты, закройте OBS и повторите"),
     (r"obs64\.exe is not in the downloaded archive", "в загруженном архиве нет obs64.exe"),
     (r"no OBS release to download", "нет релиза OBS для загрузки"),
+    (r"the download was cut off \((\d+) of (\d+) MB\)", "загрузка оборвалась ({0} из {1} МБ)"),
+    (r'A file name cannot contain (.+)', "Имя файла не может содержать {0}"),
+    (r"(.+) already exists", "{0} уже существует"),
     (r"empty hotkey", "пустое сочетание"),
     (r"unknown modifier: (.+)", "неизвестный модификатор: {0}"),
     (r"unknown key: (.+)", "неизвестная клавиша: {0}"),

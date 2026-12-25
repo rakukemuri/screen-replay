@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 from PySide6.QtCore import QByteArray, QEvent, QPoint, QPointF, QRect, QRegularExpression, QRectF, QSize, QSizeF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetricsF, QIcon, QPixmap, QPainter, QPainterPath,
                            QPen, QRegularExpressionValidator)
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFrame, QGraphicsItem, QGraphicsObject,
@@ -22,10 +23,10 @@ import naming
 import obs_controller as oc
 import subtitles
 
-from i18n import tr, tr_count
+from i18n import tr, tr_count, tr_error
 
 from . import theme as th
-from .library import Entry, LibraryStore, delete_entries, open_in_explorer
+from .library import Entry, LibraryStore, delete_entries, open_in_explorer, size_text, when_text
 from .widgets import LevelSlider, TrimTimeline, run_bg
 
 log = logging.getLogger("screen_replay.player")
@@ -673,16 +674,41 @@ QLineEdit#timeEdit:focus {{ border-color: {c['accent']}; }}
 ENV_STEP_MS = 50  # one level value per 50 ms
 
 
-def track_envelope(src: Path, stream: int) -> list[float]:
+class EnvelopeJob:
+    """The ffmpeg processes that read the sound of the open clip. stop() ends them at once: they go through the whole
+    file, and until then Windows does not let it be deleted or renamed"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs: list[subprocess.Popen] = []
+        self._stopped = False
+
+    def run(self, args: list[str]) -> bytes:
+        with self._lock:
+            if self._stopped:
+                return b""
+            proc = media._popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self._procs.append(proc)
+        out, _ = media._communicate(proc, 300)
+        return b"" if self._stopped else out
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            for p in self._procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+
+def track_envelope(job: EnvelopeJob, src: Path, stream: int) -> list[float]:
     """Peak level (0..1) of one audio stream per ENV_STEP_MS, for the meters inside the mix sliders"""
     import array
-    import subprocess
     rate = 8000
     n = rate * ENV_STEP_MS // 1000
     args = [media.ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-i", str(src), "-map", f"0:a:{stream}",
             "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"]
-    proc = media._popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    out, _ = proc.communicate(timeout=300)
+    out = job.run(args)
     pcm = array.array("h")
     pcm.frombytes(out[: len(out) // 2 * 2])
     return [max(max(pcm[i:i + n], default=0), -min(pcm[i:i + n], default=0)) / 32768
@@ -718,6 +744,7 @@ def parse_time(text: str) -> float | None:
 class TimeEdit(QLineEdit):
     """Editable time field: Enter applies, Esc reverts, Up/Down nudge 0.1 s (Shift: 1 s)"""
     committed = Signal(float)
+    left = Signal()  # Enter or Esc: the keys belong to the player again
 
     def __init__(self, tip: str):
         super().__init__()
@@ -745,7 +772,7 @@ class TimeEdit(QLineEdit):
         k = e.key()
         if k == Qt.Key_Escape:
             self.setText(fmt_time(self._value))
-            self.clearFocus()
+            self.left.emit()
             return
         if k in (Qt.Key_Up, Qt.Key_Down):
             step = 1.0 if e.modifiers() & Qt.ShiftModifier else 0.1
@@ -755,6 +782,8 @@ class TimeEdit(QLineEdit):
             self.setText(fmt_time(self._value))
             return
         super().keyPressEvent(e)
+        if k in (Qt.Key_Return, Qt.Key_Enter):
+            self.left.emit()
 
     def focusOutEvent(self, e):
         super().focusOutEvent(e)
@@ -1122,6 +1151,8 @@ class PlayerPage(QWidget):
         self._cancel: threading.Event | None = None
         self.exporting = False
         self.setFocusPolicy(Qt.StrongFocus)
+        self._env_job = EnvelopeJob()
+        self._trim_kept: tuple[Path, int, int] | None = None  # marks of the clip that was open last
         self.setStyleSheet(editor_css(th.theme.c))
         th.theme.on_change(lambda: self.setStyleSheet(editor_css(th.theme.c)))
         th.theme.on_change(_recolor_svg_buttons)
@@ -1182,7 +1213,7 @@ class PlayerPage(QWidget):
         self.time = QLabel("0:00 / 0:00")
         self.time.setObjectName("timeLabel")
         self.time.setMinimumWidth(86)
-        self.time.setToolTip("←/→ seek 5 s, Shift+←/→ 1 s")
+        self.time.setToolTip(tr("←/→ seek 5 s, Shift+←/→ 1 s"))
         self.timeline = ClipTimeline()
         self.timeline.setToolTip("")
         self.timeline.seekRequested.connect(self._seek)
@@ -1214,8 +1245,10 @@ class PlayerPage(QWidget):
         self.btn_out.clicked.connect(self.mark_out)
         self.edit_in = TimeEdit(tr("Start. Type a time (e.g. 1:05.5) and press Enter, Up/Down nudge 0.1 s"))
         self.edit_in.committed.connect(self._set_in_sec)
+        self.edit_in.left.connect(self.setFocus)
         self.edit_out = TimeEdit(tr("End. Type a time (e.g. 1:05.5) and press Enter, Up/Down nudge 0.1 s"))
         self.edit_out.committed.connect(self._set_out_sec)
+        self.edit_out.left.connect(self.setFocus)
         self.sel_len = QLabel()
         self.sel_len.setObjectName("muted")
         self.sel_len.setToolTip(tr("Length of the selected part"))
@@ -1392,8 +1425,15 @@ class PlayerPage(QWidget):
         self.envelopes: dict[str, list[float]] = {}
         self.meter_timer = QTimer(self)
         self.meter_timer.timeout.connect(self._update_meters)
+        self._devices = QMediaDevices(self)
+        self._devices.audioOutputsChanged.connect(self._follow_output)
         self._update_sel()
         self.compose()
+        # a click on a control leaves the focus on the page (Tab still reaches them), so Space always plays and the
+        # arrows always seek
+        for w in (*self.findChildren(QPushButton), *self.findChildren(QSlider)):
+            w.setFocusPolicy(Qt.TabFocus)
+        self.view.setFocusPolicy(Qt.NoFocus)
 
     # ---------- compositions ----------
     def _parts(self) -> list[QWidget]:
@@ -1534,7 +1574,7 @@ class PlayerPage(QWidget):
         self.error.hide()
         self.title.setText(entry.path.name)
         info = entry.info
-        bits = [datetime.fromtimestamp(entry.mtime).strftime("%d %b %Y, %H:%M"), media.human_size(entry.size)]
+        bits = [when_text(entry.mtime), size_text(entry.size)]
         if info:
             bits += [b for b in (media.human_time(info.duration), info.resolution,
                                  f"{info.fps:g} fps" if info.fps else "",
@@ -1543,6 +1583,8 @@ class PlayerPage(QWidget):
         self.meta.setText("  ·  ".join(bits))
         self._crop_saved = None
         self.crop_box.setCurrentIndex(0)
+        self._env_job.stop()
+        self._env_job = EnvelopeJob()
         self._clear_extras()
         self.track_map = self._detect_tracks(info)
         for sl in self.mix_sliders.values():
@@ -1558,6 +1600,8 @@ class PlayerPage(QWidget):
         self._mix_before_mute = {}
         self._subs_load(entry)
         url = QUrl.fromLocalFile(str(entry.path))
+        if self.player.source() != url:
+            self.timeline.set_duration(0)  # until the length of this clip is known
         self.player.setSource(url)
         for role, idx in self.track_map.items():
             if role == "system":
@@ -1568,10 +1612,11 @@ class PlayerPage(QWidget):
             pl.setSource(url)
             pl.tracksChanged.connect(lambda pl=pl, idx=idx: self._set_track(pl, idx))
             self.extra[role] = (pl, out)
+        self._follow_output()
         self._apply_volumes()
         self.envelopes = {}
         for role, idx in self.track_map.items():
-            run_bg(track_envelope, entry.path, idx,
+            run_bg(track_envelope, self._env_job, entry.path, idx,
                    on_done=lambda env, role=role, path=entry.path: self._envelope_ready(path, role, env),
                    on_error=lambda msg: log.debug("Level envelope failed: %s", msg))
         self.player.play()
@@ -1598,6 +1643,13 @@ class PlayerPage(QWidget):
                 roles["discord"] = 3
         return roles
 
+    def _follow_output(self):
+        """The sound goes to the device that is the default one now, not to the one from the start of the program"""
+        dev = QMediaDevices.defaultAudioOutput()
+        for out in (self.audio, *(o for _, o in self.extra.values())):
+            if out.device() != dev:
+                out.setDevice(dev)
+
     def _set_track(self, pl: QMediaPlayer, idx: int):
         if idx < len(pl.audioTracks()):
             pl.setActiveAudioTrack(idx)
@@ -1611,7 +1663,7 @@ class PlayerPage(QWidget):
         self._apply_volumes()
 
     def _envelope_ready(self, path: Path, role: str, env: list[float]):
-        if self.entry and self.entry.path == path:
+        if env and self.entry and self.entry.path == path:
             self.envelopes[role] = env
 
     def _update_meters(self):
@@ -1713,12 +1765,21 @@ class PlayerPage(QWidget):
     def _mix_changed_by_user(self) -> bool:
         return any(self.mix_sliders[r].value() != 100 for r in self.track_map)
 
-    def release(self):
-        """Stops playback and frees the file (needed before deleting or on exit)"""
-        self._subs_stop()
+    def unload(self):
+        """Stops playback and frees the file, or Windows does not let it be renamed or deleted from the gallery.
+        A running recognition goes on, the marks come back when the same clip is opened again"""
+        if self.entry and self.timeline.duration:
+            self._trim_kept = (self.entry.path, self.timeline.in_ms, self.timeline.out_ms)
+        self.timeline.set_duration(0)
+        self._env_job.stop()
         self._clear_extras()
         self.player.stop()
         self.player.setSource(QUrl())
+
+    def release(self):
+        """The same before deleting the clip and on exit: nothing may read the file any more"""
+        self._subs_stop()
+        self.unload()
 
     def _back(self):
         self.player.pause()
@@ -1738,6 +1799,8 @@ class PlayerPage(QWidget):
 
     def _duration(self, ms: int):
         self.timeline.set_duration(ms)
+        if ms and self._trim_kept and self.entry and self._trim_kept[0] == self.entry.path:
+            self.timeline.set_range(*self._trim_kept[1:])
         self._update_sel()
         self._position(self.player.position())
 
@@ -1755,6 +1818,8 @@ class PlayerPage(QWidget):
     def _error(self, _err, text):
         self.error.setText(tr("Cannot play this file: {e}").format(e=text))
         self.error.show()
+        if not self.timeline.duration and self.entry and self.entry.info:
+            self._duration(int(self.entry.info.duration * 1000))  # ffmpeg can still cut and convert it
 
     def _toggle_mute(self):
         self.audio.setMuted(not self.audio.isMuted())
@@ -1764,11 +1829,13 @@ class PlayerPage(QWidget):
 
     # ---------- trimming ----------
     def mark_in(self):
-        self.timeline.set_range(self.player.position(), self.timeline.out_ms)
+        pos, end = self.player.position(), self.timeline.out_ms
+        self.timeline.set_range(pos, end if end > pos else self.timeline.duration)  # a start after the end: up to the end
         self._update_sel()
 
     def mark_out(self):
-        self.timeline.set_range(self.timeline.in_ms, self.player.position())
+        start, pos = self.timeline.in_ms, self.player.position()
+        self.timeline.set_range(start if start < pos else 0, pos)  # an end before the start: from the beginning
         self._update_sel()
 
     def _reset(self):
@@ -1851,8 +1918,15 @@ class PlayerPage(QWidget):
             return
         if not self.entry:
             return
+        if not self.timeline.duration:
+            self.toast.show_message(tr("The clip is still loading"), "warn")
+            return
         cfg = oc.load_config()
-        out_dir = oc.resolve_path(cfg["gui"]["edits_dir"])
+        try:
+            out_dir = oc.edits_dir(cfg)
+        except OSError as e:
+            self.toast.show_message(tr("Export failed: {e}").format(e=e), "error")
+            return
         start, end = self.timeline.in_ms / 1000, self.timeline.out_ms / 1000
         name = naming.render(cfg.get("naming", {}).get("edited", naming.DEFAULT_EDIT), datetime.now(),
                              end - start, self.entry.path.stem, naming.DEFAULT_EDIT)
@@ -1860,7 +1934,6 @@ class PlayerPage(QWidget):
         crop = self.view.crop.crop() if self.view.crop.isVisible() else None
         precise = bool(cfg["gui"].get("precise_cut", True))  # set in Settings
         mix = self._mix_values()
-        subs = self._subs_for_export(start, end, crop)
         preset = self.export_preset
         src_kbps = self._src_kbps()
         info = self.entry.info
@@ -1869,6 +1942,7 @@ class PlayerPage(QWidget):
                                                       info.fps if info else 0) is None:
             self.toast.show_message(tr("Too long for Discord: even 480p would look bad, shorten the clip"), "warn")
             return
+        subs = self._subs_for_export(start, end, crop)
         if (not self.timeline.is_trimmed() and crop is None and not self._mix_changed_by_user() and subs is None
                 and preset == "original"):
             self.toast.show_message(tr("Nothing to export: set start/end, a crop or audio volumes"), "warn")
@@ -1968,7 +2042,8 @@ class PlayerPage(QWidget):
             self.toast.show_message(tr("Export cancelled"), "warn")
         else:
             log.error("Export failed: %s", msg)
-            self.toast.show_message(tr("Export failed, see the log"), "error")
+            self.toast.show_message(tr("Export failed, see the log") if msg.startswith("ffmpeg export failed")
+                                    else tr("Export failed: {e}").format(e=tr_error(msg)), "error")
 
     def cancel_export(self):
         if self._cancel:
@@ -2189,10 +2264,11 @@ class PlayerPage(QWidget):
         if cancel.is_set():
             return
         self.subs_busy, self._subs_cancel = False, None
-        subtitles.save_cached(src, cues, bool(cues))
         log.info("Subtitles: %d lines in %s", len(cues), src.name)
-        if self.entry and self.entry.path == src:
-            self.subs_cues, self.subs_on = cues, bool(cues)
+        if cues:  # nothing found this time: the lines from before (and their corrections) stay
+            subtitles.save_cached(src, cues, True)
+        if cues and self.entry and self.entry.path == src:
+            self.subs_cues, self.subs_on = cues, True
             self.view.subs.set_cues(cues)
         self._subs_ui()
         if cues:
@@ -2243,6 +2319,7 @@ class PlayerPage(QWidget):
 
     def keyPressEvent(self, e):
         k = e.key()
+        vk = e.nativeVirtualKey()  # the letters by their place on the keyboard: the layout may be Russian
         step = 1000 if e.modifiers() & Qt.ShiftModifier else 5000
         if k == Qt.Key_Space:
             self.toggle()
@@ -2250,9 +2327,9 @@ class PlayerPage(QWidget):
             self._set_pos(max(0, self.player.position() - step))
         elif k == Qt.Key_Right:
             self._set_pos(min(self.player.duration(), self.player.position() + step))
-        elif k == Qt.Key_I:
+        elif k == Qt.Key_I or vk == 0x49:
             self.mark_in()
-        elif k == Qt.Key_O:
+        elif k == Qt.Key_O or vk == 0x4F:
             self.mark_out()
         elif k == Qt.Key_Escape:
             self._back()
@@ -2301,6 +2378,7 @@ class SubtitleEditor(QDialog):
         row = QHBoxLayout()
         self.btn_del = _tool_button("delete", tr("Delete line"), tr("Delete the selected lines (Del)"))
         self.btn_del.clicked.connect(self._delete)
+        self.btn_del.setAutoDefault(False)  # Enter in the table must not delete the line
         close = QPushButton(tr("Done"))
         close.setObjectName("primary")
         close.clicked.connect(self.accept)

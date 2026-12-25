@@ -65,6 +65,8 @@ def _download(url: str, part: Path, size: int, progress, cancel) -> None:
             n += len(buf)
             if progress:
                 progress(min(0.9, 0.9 * n / total))
+        if n < int(r.headers.get("Content-Length") or 0):  # urllib ends quietly when the connection breaks
+            raise RuntimeError(f"the download was cut off ({n // 1_000_000} of {total // 1_000_000} MB)")
 
 log = logging.getLogger("screen_replay.components")
 
@@ -88,11 +90,15 @@ TEMP_SUFFIXES = (".unpack", ".removing")  # half-unpacked or half-deleted OBS fo
 def remove_obs(d: Path | None = None) -> None:
     """Deletes the portable OBS folder completely (Settings > Advanced > Components > Remove), so it can be
     downloaded again. OBS must already be closed. The folder is renamed first: a removal that stops half-way
-    never leaves a broken OBS that the program would try to start"""
-    d = d or obs_dir()
+    never leaves a broken OBS that the program would try to start.
+    Only a copy next to the program is deleted, never the user's own OBS that [obs] dir in config.toml points to"""
+    if d is None or d.parent != APP_DIR:
+        d = obs_dir()
     if d is None:
         return
-    trash = d.with_name(d.name + ".removing")
+    for p in APP_DIR.glob(f"*{TEMP_SUFFIXES[1]}"):  # leftovers of an earlier removal
+        shutil.rmtree(p, ignore_errors=True)
+    trash = d.with_name(f"{d.name}.{int(time.time())}{TEMP_SUFFIXES[1]}")  # a leftover that cannot be deleted is no obstacle
     for attempt in range(10):  # files of a just-killed OBS can stay locked for a moment
         try:
             if d.exists():
@@ -114,8 +120,6 @@ def remove_obs(d: Path | None = None) -> None:
         if not trash.exists():
             break
         time.sleep(1)
-    for p in APP_DIR.glob(f"*{TEMP_SUFFIXES[1]}"):  # leftovers of an earlier removal
-        shutil.rmtree(p, ignore_errors=True)
     log.info("OBS removed from %s", d.name)
 
 
