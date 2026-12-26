@@ -19,6 +19,7 @@ import os
 import sys
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import threading
@@ -71,18 +72,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "connect_timeout": 30,
     },
     "websocket": {"host": "127.0.0.1", "port": 4455, "password": PUBLIC_PASSWORD},
-    "capture": {"monitor": 0, "method": "wgc", "capture_cursor": True, "desktop_audio": True, "microphone": False,
+    "capture": {"monitor": 0, "monitor_id": "", "method": "wgc", "capture_cursor": True, "desktop_audio": True,
+                "microphone": False,
                 "desktop_device": "default", "mic_device": "default",
                 "discord": True, "discord_app": DISCORD_WINDOW,  # the app recorded on its own track
                 "system_volume": 100, "mic_volume": 100, "discord_volume": 100},
     "video": {"fps": 60, "output_width": 1920, "output_height": 1080, "scale_filter": "bilinear"},
     "encoder": {
         "codec": "h264",
-        "rate_control": "CQP",  # Settings > Quality switches it to VBR with bitrate_kbps per level
-        "quality": "",          # best | high | balanced | compact (empty = old CQP setting)
-        "cqp": 23,
+        "rate_control": "VBR",
+        "quality": "",          # "mbps40" etc., written by Settings > Quality; empty = never chosen
+        "cqp": 23,              # only for rate_control = "CQP"
         "preset": "p2",
-        "bitrate_kbps": 20000,
+        "bitrate_kbps": 0,      # 0 = by the size of the recorded picture, see record_kbps()
         "keyframe_sec": 1,
         "x264_preset": "ultrafast",
     },
@@ -166,11 +168,10 @@ def load_config(path: str | os.PathLike | None = None) -> dict:
             log.warning("Could not read %s, using default settings: %s", path.name, e)
     else:
         log.warning("File %s not found, using default settings", path)
-    if USER_SETTINGS.exists():
-        try:
-            _deep_merge(cfg, json.loads(USER_SETTINGS.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as e:
-            log.warning("Could not read %s: %s", USER_SETTINGS.name, e)
+    try:
+        _deep_merge(cfg, _read_user_settings())
+    except OSError as e:
+        log.warning("Could not read %s: %s", USER_SETTINGS.name, e)
     _keep_old_folders(cfg)
     _own_password(cfg)
     return cfg
@@ -188,39 +189,113 @@ def _keep_old_folders(cfg: dict) -> None:
             cfg[section][key] = name
 
 
+_session_password = ""  # generated in this run: load_config() is called many times and must always give the same one
+
+
 def _own_password(cfg: dict) -> None:
     """Replaces the public placeholder password by a random one, kept in settings.json. OBS gets it from
     prepare_configs() at its next start (a leftover copy of our OBS is always restarted)"""
+    global _session_password
     ws = cfg.get("websocket")
     if not isinstance(ws, dict) or ws.get("password") != PUBLIC_PASSWORD:
         return
-    password = secrets.token_urlsafe(18)
-    try:
-        save_user_settings({"websocket": {"password": password}})
-    except OSError as e:
-        log.warning("Could not save a new websocket password, keeping the default one: %s", e)
-        return
-    ws["password"] = password
-    log.info("Generated a private obs-websocket password (saved in %s)", USER_SETTINGS.name)
+    with _settings_lock:
+        if not _session_password:
+            _session_password = secrets.token_urlsafe(18)
+            try:
+                save_user_settings({"websocket": {"password": _session_password}})
+                log.info("Generated a private obs-websocket password (saved in %s)", USER_SETTINGS.name)
+            except OSError as e:
+                log.warning("Could not save the new obs-websocket password, it works until the program is closed: %s", e)
+        ws["password"] = _session_password
+
+
+_settings_lock = threading.RLock()  # settings.json is read and written from several threads
+_settings_kept = False              # the copy of the last good settings.json is made once per run
+
+
+def _beside_settings(suffix: str) -> Path:
+    return USER_SETTINGS.with_name(USER_SETTINGS.name + suffix)
+
+
+def replace_file(src: Path, dst: Path) -> None:
+    """os.replace() that waits a little while another program (antivirus, backup) holds dst"""
+    for left in range(9, -1, -1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)
+
+
+def _read_user_settings() -> dict:
+    """settings.json, {} if there is none. A damaged one (power loss, a typo made by hand) is put aside as
+    settings.json.broken and the last good copy takes its place. OSError: the file is there but cannot be read
+    now, so it must not be overwritten either"""
+    with _settings_lock:
+        for left in range(4, -1, -1):
+            try:
+                raw = USER_SETTINGS.read_bytes()
+                break
+            except FileNotFoundError:
+                return {}
+            except OSError:
+                if not left:
+                    raise
+                time.sleep(0.05)
+        try:
+            return _settings_dict(raw)
+        except ValueError as e:
+            log.warning("%s is damaged (%s), using its last good copy", USER_SETTINGS.name, e)
+        good, data = _beside_settings(".bak"), {}
+        try:
+            data = _settings_dict(good.read_bytes())
+        except (OSError, ValueError) as e:
+            log.warning("There is no good copy of %s, default settings are used: %s", USER_SETTINGS.name, e)
+        try:
+            replace_file(USER_SETTINGS, _beside_settings(".broken"))
+            if data:
+                shutil.copyfile(good, USER_SETTINGS)
+        except OSError as e:
+            log.warning("Could not put the damaged %s aside: %s", USER_SETTINGS.name, e)
+        return data
+
+
+def _settings_dict(raw: bytes) -> dict:
+    data = json.loads(raw.decode("utf-8-sig"))  # Notepad may have added a BOM
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    return data
 
 
 def save_user_settings(updates: dict) -> None:
-    """Merges GUI changes into settings.json (config.toml stays untouched)"""
-    data: dict = {}
-    if USER_SETTINGS.exists():
-        try:
-            data = json.loads(USER_SETTINGS.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-    _deep_merge(data, copy.deepcopy(updates))
-    tmp = USER_SETTINGS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, USER_SETTINGS)
+    """Merges GUI changes into settings.json (config.toml stays untouched). OSError if it cannot be written"""
+    global _settings_kept
+    with _settings_lock:
+        data = _read_user_settings()
+        if data and not _settings_kept:
+            _beside_settings(".bak").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            _settings_kept = True
+        _deep_merge(data, copy.deepcopy(updates))
+        tmp = USER_SETTINGS.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())  # otherwise a power loss right after the swap can leave an empty file
+        replace_file(tmp, USER_SETTINGS)
 
 
 def app_exe(window: str) -> str:
     """The exe name of an OBS window id "title:class:exe" (OBS writes ":" inside parts as "#3A")"""
     return window.rsplit(":", 1)[-1].replace("#3A", ":") if window else ""
+
+
+def app_name(window: str) -> str:
+    """The app recorded on its own track, as it is called on the screen"""
+    name = re.sub(r"\.exe$", "", app_exe(window), flags=re.IGNORECASE)
+    return "Discord" if name.lower() in ("", "discord") else name
 
 
 def videos_dir() -> Path:
@@ -256,6 +331,52 @@ def resolve_path(p: str | os.PathLike) -> Path:
     return p if p.is_absolute() else (APP_DIR / p).resolve()
 
 
+_bad_dirs: set[str] = set()  # folders already reported to the log
+
+
+def usable_dir(configured: str | os.PathLike, default: str) -> Path:
+    """The folder from the settings, created when needed. While it is not available (an unplugged drive, no rights)
+    the default one is used, so the program goes on recording and no clip is lost"""
+    error: OSError | None = None
+    for p in (configured, default):
+        d = resolve_path(p)
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            _bad_dirs.discard(str(d))
+            return d
+        except OSError as e:
+            error = error or e
+            if str(d) not in _bad_dirs:
+                _bad_dirs.add(str(d))
+                log.warning("Folder %s is not available: %s", d, e)
+    raise error
+
+
+def check_folder(folder: Path) -> None:
+    """Raises OSError when files cannot be written to the folder"""
+    folder.mkdir(parents=True, exist_ok=True)
+    probe = folder / f".screen_replay_{os.getpid()}.tmp"
+    probe.touch()
+    try:
+        probe.unlink()
+    except OSError as e:  # an antivirus looks at it: the folder is fine
+        log.debug("Could not delete %s: %s", probe, e)
+
+
+def clips_dir(cfg: dict) -> Path:
+    return usable_dir(cfg["replay"]["clips_dir"], DEFAULT_CLIPS_DIR)
+
+
+def edits_dir(cfg: dict) -> Path:
+    return usable_dir(cfg["gui"]["edits_dir"], DEFAULT_EDITS_DIR)
+
+
+def is_inside(path: str | None, folder: Path) -> bool:
+    """A file path is somewhere in the folder ("OBS 2" next to "OBS" is another folder)"""
+    root = os.path.normcase(str(folder)).rstrip("\\/") + os.sep
+    return bool(path) and os.path.normcase(path).startswith(root)
+
+
 def find_obs_dir(configured: str | os.PathLike) -> Path:
     """OBS folder from config.toml, or if it has no obs64.exe - the first matching folder next to the program
     (for example an unpacked OBS-Studio-33.0.3-Windows-x64 archive)"""
@@ -271,10 +392,23 @@ def find_obs_dir(configured: str | os.PathLike) -> Path:
     return p
 
 
-def estimate_buffer_mb(cfg: dict) -> int:
+def record_kbps(cfg: dict, screen: tuple[int, int] | None = None) -> int:
+    """Bitrate of the recording. Until the user has chosen one: 20 Mbit/s up to Full HD, 40 Mbit/s above.
+    It is the recorded picture that counts, not the display. screen = size of the display, if it is known"""
+    chosen = int(cfg["encoder"]["bitrate_kbps"])
+    if chosen > 0:
+        return chosen
+    if not screen:
+        mon = pick_windows_monitor(int(cfg["capture"]["monitor"]))
+        screen = (mon["width"], mon["height"]) if mon else (1920, 1080)
+    w, h = compute_output_size(*screen, int(cfg["video"]["output_width"]), int(cfg["video"]["output_height"]))
+    return 20000 if w * h <= 1920 * 1080 else 40000
+
+
+def estimate_buffer_mb(cfg: dict, screen: tuple[int, int] | None = None) -> int:
     """Buffer memory limit in MB: bitrate (video + audio) * duration * safety factor"""
-    enc, rp = cfg["encoder"], cfg["replay"]
-    kbps = float(enc["bitrate_kbps"]) + AUDIO_KBPS * len(TRACK_NAMES)
+    rp = cfg["replay"]
+    kbps = record_kbps(cfg, screen) + AUDIO_KBPS * len(TRACK_NAMES)
     mb = kbps * 1000 / 8 * float(rp["buffer_seconds"]) / (1024 * 1024) * float(rp["ram_safety_factor"])
     return int(math.ceil(mb / 64.0) * 64)
 
@@ -359,6 +493,10 @@ def list_monitors() -> list[dict]:
     return result
 
 
+def screen_names() -> list[str]:
+    return sorted(m["name"] for m in list_monitors())
+
+
 def _refresh_rate(device: str) -> int:
     """Current refresh rate of a display in Hz, 0 if unknown"""
     from ctypes import wintypes
@@ -403,6 +541,16 @@ def display_hz(index: int, obs_names: list[str] | None = None) -> int:
                 return hit["hz"]
     mon = pick_windows_monitor(index)
     return mon["hz"] if mon else 0
+
+
+def display_size(index: int, obs_names: list[str] | None = None) -> tuple[int, int] | None:
+    """Size of the display picked in Settings, None if unknown"""
+    if index >= 1 and obs_names and index <= len(obs_names):
+        m = MONITOR_RE.search(obs_names[index - 1])
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    mon = pick_windows_monitor(index)
+    return (mon["width"], mon["height"]) if mon else None
 
 
 def fps_choices(hz: int, current: int) -> list[int]:
@@ -706,10 +854,10 @@ def encoder_codec(enc_id: str) -> str:
     return "h264"
 
 
-def build_encoder_settings(enc_id: str, cfg: dict) -> dict:
+def build_encoder_settings(enc_id: str, cfg: dict, screen: tuple[int, int] | None = None) -> dict:
     e = cfg["encoder"]
     rc = str(e["rate_control"]).upper()
-    kbps = int(e["bitrate_kbps"])
+    kbps = record_kbps(cfg, screen)
     keyint = int(e["keyframe_sec"])
     if enc_id == X264_ID:
         return {
@@ -755,20 +903,31 @@ def _ini_str(v: Any) -> str:
 class _Ini:
     def __init__(self, path: Path):
         self.path = path
-        self.cp = configparser.ConfigParser(
-            interpolation=None, strict=False, delimiters=("=",), comment_prefixes=(),
-            allow_no_value=True, default_section="\x00no-default\x00",
-        )
-        self.cp.optionxform = str  # OBS keys are case-sensitive
+        self.cp = self._parser()
         self.bom = True
         self.changed = not path.exists()
         if path.exists():
             raw = path.read_bytes()
             self.bom = raw.startswith(b"\xef\xbb\xbf")
-            self.cp.read_string(raw.decode("utf-8-sig", errors="replace"))
+            try:
+                self.cp.read_string(raw.decode("utf-8-sig", errors="replace"))
+            except configparser.Error as e:  # e.g. zeros after a power loss: OBS could never be started again
+                log.warning("%s is damaged and will be created again: %s", path, str(e).splitlines()[0])
+                shutil.copyfile(path, path.with_name(path.name + ".broken"))
+                self.cp, self.bom, self.changed = self._parser(), True, True
+
+    @staticmethod
+    def _parser() -> configparser.ConfigParser:
+        cp = configparser.ConfigParser(
+            interpolation=None, strict=False, delimiters=("=",), comment_prefixes=(),
+            allow_no_value=True, default_section="\x00no-default\x00",
+        )
+        cp.optionxform = str  # OBS keys are case-sensitive
+        return cp
 
     def set(self, section: str, key: str, value: Any) -> None:
-        value = _ini_str(value)
+        # OBS reads \r and \n in a value as line breaks (C:\Users\roman, D:\new), so backslashes are doubled, as OBS does
+        value = _ini_str(value).replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
         if not self.cp.has_section(section):
             self.cp.add_section(section)
         if self.cp.get(section, key, fallback=None) != value:
@@ -784,7 +943,7 @@ class _Ini:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         with open(tmp, "w", encoding="utf-8-sig" if self.bom else "utf-8", newline="\n") as f:
             f.write(buf.getvalue())
-        os.replace(tmp, self.path)
+        replace_file(tmp, self.path)
         return True
 
 
@@ -792,10 +951,9 @@ def _update_json(path: Path, updates: dict) -> bool:
     data: dict = {}
     if path.exists():
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            data = _settings_dict(path.read_bytes())
         except (OSError, ValueError):
             log.warning("Could not read %s, the file will be recreated", path)
-            data = {}
     new = dict(data)
     new.update(updates)
     if new == data and path.exists():
@@ -803,7 +961,7 @@ def _update_json(path: Path, updates: dict) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(new, indent=4, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    replace_file(tmp, path)
     return True
 
 
@@ -843,7 +1001,7 @@ class ObsController:
         self.collection = o["collection"]
         self.scene = o["scene"]
         self.refresh_paths()
-        self.clips_dir = resolve_path(self.cfg["replay"]["clips_dir"])
+        self.clips_dir = resolve_path(self.cfg["replay"]["clips_dir"])  # the folder OBS writes the buffer to
         self.buffer_mb = estimate_buffer_mb(self.cfg)
 
         self.encoder_id: str | None = None
@@ -851,8 +1009,17 @@ class ObsController:
         self.base_size: tuple[int, int] | None = None
         self.output_size: tuple[int, int] | None = None
         self.monitor_name = ""
+        self.monitor_size: tuple[int, int] | None = None
+        self.monitor_ids: list[str] = []  # ids of the displays in list_obs_monitors()
+        self._monitor_now: Any = None  # the display OBS records
+        self._monitor_guess = False  # the chosen display was off when it was set up, so this one may be another
+        self._screens: list[str] = []  # displays that were on at that moment, and at the last look
+        self._screens_seen: list[str] = []
         self.launched_by_us = False
         self.ready = False
+        # start() or apply_config() stopped half-way, OBS runs without some of the settings: "all" or only the "live" ones
+        self.unfinished = ""
+        self._finish_left = 0    # how many more times finish_setup() may try
         self.ws_port = int(self.cfg["websocket"]["port"])  # the port of our OBS, see _pick_port()
 
         self.levels: dict[str, tuple[float, float]] = {}  # input name -> (peak 0..1, monotonic time)
@@ -862,6 +1029,7 @@ class ObsController:
         self._client: Any = None
         self._events: Any = None
         self._req_lock = threading.RLock()
+        self._connect_lock = threading.RLock()  # a save and the status poll may both find the connection lost
         self._start_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._launch_wall: float | None = None  # time.time() of our last OBS launch (Safe Mode check)
@@ -886,7 +1054,7 @@ class ObsController:
             self.refresh_paths()
             if not self.exe.exists():
                 raise ObsMissing("OBS is not installed")
-            self.clips_dir.mkdir(parents=True, exist_ok=True)
+            self.clips_dir = clips_dir(self.cfg)
             if self.is_running():
                 self.launched_by_us = False
                 if self._adopt_running_obs():
@@ -904,10 +1072,29 @@ class ObsController:
             self.ws_port = self._pick_port()
             enc = self._pick_encoder(self._offline_encoders())
             self.prepare_configs(enc)
+            self.unfinished, self._finish_left = "all", 3
             self._launch_and_connect(multi=self.is_running())
             self.configure()
-            self.ready = True
+            self.ready, self.unfinished = True, ""
             log.info("Ready: replay buffer keeps the last %d min", int(self.cfg["replay"]["buffer_seconds"]) // 60)
+
+    def finish_setup(self) -> None:
+        """Completes a start (or a change of settings) that stopped half-way, e.g. OBS answered only after
+        connect_timeout: its scene is still empty and the buffer would record a black picture"""
+        if not self.unfinished or not self._start_lock.acquire(blocking=False):
+            return  # nothing to complete, or a start / new settings are in progress
+        try:
+            if self.unfinished and self.connected and self._finish_left > 0:
+                self._finish_left -= 1
+                log.info("Completing the setup of OBS that was interrupted")
+                if self.unfinished == "all":
+                    self.configure()
+                else:
+                    self._apply_live()
+                self.ready, self.unfinished = True, ""
+                log.info("OBS is set up")
+        finally:
+            self._start_lock.release()
 
     def _pick_port(self) -> int:
         """The configured obs-websocket port, or the next free one when another program (e.g. another OBS) has it"""
@@ -923,6 +1110,8 @@ class ObsController:
         """Our portable OBS is running (is_running() also counts other OBS installations)"""
         if self._proc is not None and self._proc.poll() is None:
             return True
+        if not self.exe.exists():
+            return False
         ours = os.path.normcase(str(self.exe))
         return any(os.path.normcase(process_path(p) or "") == ours for p in find_obs_pids())
 
@@ -942,6 +1131,8 @@ class ObsController:
         if connected:
             try:
                 buffer = self.replay_buffer_active()
+            except OBSSDKRequestError as e:  # OBS answers, but has no buffer now (it is loading, or it was turned off in OBS)
+                log.debug("No replay buffer: %s", e)
             except ObsError:
                 connected = False
         return {"running": running, "connected": connected, "buffer": buffer, "ready": self.ready}
@@ -949,9 +1140,12 @@ class ObsController:
     def ensure_connected(self, timeout: float = 5) -> None:
         if self.connected:
             return
-        if not self.own_running():
-            raise ObsNotConnected("OBS is not running. Call obs_controller.get_controller().start() first")
-        self.connect(timeout=timeout)
+        with self._connect_lock:
+            if self.connected:  # another thread has just done it
+                return
+            if not self.own_running():
+                raise ObsNotConnected("OBS is not running. Call obs_controller.get_controller().start() first")
+            self.connect(timeout=timeout)
 
     def replay_buffer_active(self) -> bool:
         return bool((self.req("GetReplayBufferStatus") or {}).get("outputActive", False))
@@ -968,6 +1162,7 @@ class ObsController:
     def start_replay_buffer(self) -> None:
         if self.replay_buffer_active():
             return
+        self._wait_output_closed()
         self.req("StartReplayBuffer")
         if not self._wait_buffer(True, 10):
             raise ObsError("Replay buffer did not start. Check the OBS log in obs/config/obs-studio/logs")
@@ -979,6 +1174,20 @@ class ObsController:
         self.req("StopReplayBuffer")
         if not self._wait_buffer(False, 10):
             raise ObsError("Could not stop the replay buffer to apply settings")
+        self._wait_output_closed()
+
+    def _wait_output_closed(self, timeout: float = 10) -> None:
+        """OBS reports the buffer as stopped while its encoder is still closing. A start at this moment is ignored
+        without an error, so the buffer would stay off"""
+        limit = time.monotonic() + timeout
+        while time.monotonic() < limit:
+            try:
+                outputs = self.req("GetOutputList").get("outputs") or []
+            except OBSSDKRequestError:
+                return
+            if not any(o.get("outputKind") == "replay_buffer" and o.get("outputActive") for o in outputs):
+                return
+            time.sleep(0.05)
 
     def shutdown(self) -> None:
         """Called when the program exits: always closes the portable OBS of this program.
@@ -992,6 +1201,10 @@ class ObsController:
     # ---------- websocket ----------
 
     def connect(self, timeout: float | None = None) -> None:
+        with self._connect_lock:
+            self._connect(timeout)
+
+    def _connect(self, timeout: float | None) -> None:
         timeout = float(timeout or self.cfg["obs"]["connect_timeout"])
         ws = self.cfg["websocket"]
         host, port, password = ws["host"], self.ws_port, ws.get("password") or ""
@@ -1022,8 +1235,7 @@ class ObsController:
         Another OBS installation is not touched"""
         self.disconnect()
         self.ready = False
-        ours = os.path.normcase(str(self.obs_dir))
-        pids = [p for p in find_obs_pids() if os.path.normcase(process_path(p) or "").startswith(ours)]
+        pids = [p for p in find_obs_pids() if is_inside(process_path(p), self.obs_dir)]
         if self._proc is not None and self._proc.poll() is None and self._proc.pid not in pids:
             pids.append(self._proc.pid)
         for pid in pids:
@@ -1084,7 +1296,8 @@ class ObsController:
                 self.levels[item.get("inputName", "")] = (float(peak), now)
 
         ev.callback.register([on_replay_buffer_saved, on_exit_started, on_input_volume_meters])
-        self._events = ev
+        with self._req_lock:
+            self._events = ev
 
     # ---------- process start and stop ----------
 
@@ -1104,11 +1317,10 @@ class ObsController:
     def _clear_unusable_obs(self) -> None:
         """Kills running OBS processes that do not answer on the websocket and are either our portable copy
         or cannot be identified (a hung OBS stuck while closing). Another OBS installation is left alone"""
-        ours_dir = os.path.normcase(str(self.obs_dir))
         for pid in find_obs_pids():
             path = process_path(pid)
             log.info("Running OBS without websocket: pid %d, %s", pid, path or "path unknown")
-            if path and not os.path.normcase(path).startswith(ours_dir):
+            if path and not is_inside(path, self.obs_dir):
                 log.info("It is another OBS installation, leaving it alone and starting ours next to it")
                 continue
             log.warning("Killing unresponsive OBS (pid %d)", pid)
@@ -1116,7 +1328,7 @@ class ObsController:
                            creationflags=CREATE_NO_WINDOW)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and any(
-                (process_path(p) or ours_dir).lower().startswith(ours_dir.lower()) for p in find_obs_pids()):
+                not path or is_inside(path, self.obs_dir) for path in map(process_path, find_obs_pids())):
             time.sleep(0.5)
 
     def _launch_and_connect(self, multi: bool = False) -> None:
@@ -1203,10 +1415,11 @@ class ObsController:
             log.info("Created %s", pm)
         # our portable OBS has its own config folder, so its marks can be cleared even next to another OBS
         self._clear_crash_sentinel()
-        # --disable-shutdown-check is ignored by OBS 33 but kept for older versions
+        # --disable-shutdown-check is ignored by OBS 33 but kept for older versions.
+        # No --startreplaybuffer: OBS starts the buffer 0.2 s after it begins to answer, and refuses the video settings
+        # (or even hangs) when they come at this moment. configure() starts the buffer when everything is set up
         args = [
-            str(self.exe), "--portable", "--minimize-to-tray", "--disable-shutdown-check",
-            "--disable-updater", "--startreplaybuffer",
+            str(self.exe), "--portable", "--minimize-to-tray", "--disable-shutdown-check", "--disable-updater",
             "--profile", self.profile, "--collection", self.collection,
         ]
         if multi:
@@ -1455,15 +1668,16 @@ class ObsController:
             "enc": self._get_profile_param("AdvOut", "RecEncoder"),
             "rb": self._get_profile_param("AdvOut", "RecRB"),
         }
+        base = self._setup_display()
+        self.buffer_mb = estimate_buffer_mb(self.cfg, base)
         for section, key, value in self._profile_params(enc):
             self.req("SetProfileParameter", {
                 "parameterCategory": section, "parameterName": key, "parameterValue": value,
             })
-        _update_json(self.profile_dir / "recordEncoder.json", build_encoder_settings(enc, self.cfg))
+        _update_json(self.profile_dir / "recordEncoder.json", build_encoder_settings(enc, self.cfg, base))
 
-        base = self._setup_display()
         self._apply_video(base)
-        self._fit_display(base)
+        self._fit_display()
         self._setup_audio()
 
         needs_restart = (prev["mode"] != "Advanced" or prev["enc"] != enc
@@ -1512,6 +1726,14 @@ class ObsController:
     def _input_names(self) -> dict[str, dict]:
         return {i["inputName"]: i for i in self.req("GetInputList").get("inputs", [])}
 
+    def _remove_input(self, name: str) -> None:
+        """OBS answers before the source is really gone. Until then its name is taken: a new source under it is refused,
+        and a source switched off and on again would be taken for a working one and then disappear"""
+        self.req("RemoveInput", {"inputName": name})
+        limit = time.monotonic() + 2
+        while name in self._input_names() and time.monotonic() < limit:
+            time.sleep(0.02)
+
     def _ensure_input(self, name: str, kind: str, settings: dict) -> None:
         inputs = self._input_names()
         if name in inputs:
@@ -1543,25 +1765,79 @@ class ObsController:
                                     "capture_cursor": bool(cap["capture_cursor"])}
         self._ensure_input(DISPLAY_SOURCE, "monitor_capture", settings)
 
+        self._screens = self._screens_seen = screen_names()
+        self._remember_display()
         key, value, size, name = self._pick_monitor_obs(int(cap["monitor"]))
         if key is not None:
             settings[key] = value
         # always re-applied: an existing source keeps its old capture method otherwise
         self.req("SetInputSettings", {"inputName": DISPLAY_SOURCE, "inputSettings": settings, "overlay": True})
-        self.monitor_name = name
+        self.monitor_name, self.monitor_size, self._monitor_now = name, size, value
         log.info("Monitor: %s (%dx%d), method %s", name or "default", *size, cap.get("method", "wgc"))
         return size
+
+    def follow_display(self) -> str:
+        """The chosen display was off when OBS was set up, so another one is recorded. Once more displays are on, OBS gets
+        the chosen one while the buffer keeps recording (a picture of another size gets black bars until the buffer
+        restarts). Returns its name if OBS has been switched to it"""
+        if not (self.ready and self._monitor_guess) or not self._start_lock.acquire(blocking=False):
+            return ""
+        try:
+            now = screen_names()
+            if not now or now == self._screens or now != self._screens_seen:  # Windows may still be arranging them
+                self._screens_seen = now
+                return ""
+            want, was = self.cfg["capture"].get("monitor_id"), self._monitor_now
+            if want and want not in [i.get("itemValue") for i in self._monitor_items()]:
+                self._screens = now  # it is still off
+                return ""
+            self.unfinished, self._finish_left = "live", 3
+            self._apply_live()
+            self.unfinished = ""
+            return self.monitor_name if self._monitor_now != was else ""
+        finally:
+            self._start_lock.release()
+
+    def _monitor_items(self, prop: str = "monitor_id") -> list[dict]:
+        """Displays in the order of OBS. A new source has "[Select a display to capture]" on top (value DUMMY): it is
+        not a display, and with it "display 1" meant that line and the picture stayed black"""
+        try:
+            items = self.req("GetInputPropertiesListPropertyItems", {
+                "inputName": DISPLAY_SOURCE, "propertyName": prop}).get("propertyItems", [])
+        except OBSSDKRequestError:
+            return []
+        return [i for i in items if i.get("itemValue") != "DUMMY"]
+
+    @staticmethod
+    def _display_place(cap: dict, items: list[dict]) -> int:
+        """The number of a display is its place in the list, and Windows changes the order when displays are plugged in
+        or out. So the chosen one is found by its id, and by the number only when the id is unknown (0 = the main one)"""
+        ids, want = [i.get("itemValue") for i in items], cap.get("monitor_id")
+        return ids.index(want) + 1 if want and want in ids else int(cap["monitor"])
+
+    def _remember_display(self) -> None:
+        """Keeps the id of the chosen display next to its number, and the number right after the order has changed"""
+        cap, items = self.cfg["capture"], self._monitor_items()
+        place, want = self._display_place(cap, items), cap.get("monitor_id")
+        # the only display connected now says nothing about the one that was chosen by its number among several
+        self._monitor_guess = (want not in [i.get("itemValue") for i in items]) if want else (
+            len(items) < 2 or place > len(items))
+        if not 1 <= place <= len(items) or (len(items) == 1 and not want):
+            return
+        new = {"monitor": place, "monitor_id": want or items[place - 1].get("itemValue") or ""}
+        try:
+            if any(cap.get(k) != v for k, v in new.items()) and "monitor" in _read_user_settings().get("capture", {}):
+                log.info("The chosen display is number %d (was %s)", place, cap["monitor"])
+                cap.update(new)  # a number from config.toml is left alone: the id would win over later edits there
+                save_user_settings({"capture": new})
+        except OSError as e:
+            log.warning("Could not save the chosen display: %s", e)
 
     def _pick_monitor_obs(self, index: int) -> tuple[str | None, Any, tuple[int, int], str]:
         items: list[dict] = []
         key = None
         for prop in ("monitor_id", "monitor"):
-            try:
-                items = self.req("GetInputPropertiesListPropertyItems", {
-                    "inputName": DISPLAY_SOURCE, "propertyName": prop,
-                }).get("propertyItems", [])
-            except OBSSDKRequestError:
-                items = []
+            items = self._monitor_items(prop)
             if items:
                 key = prop
                 break
@@ -1602,7 +1878,8 @@ class ObsController:
                      v.get("scale_filter", "bilinear"))
         self.base_size, self.output_size = (bw, bh), (ow, oh)
 
-    def _fit_display(self, base: tuple[int, int]) -> None:
+    def _fit_display(self) -> None:
+        base = self.base_size  # the frame of the video: a display that is changed while recording can have another size
         try:
             item_id = self.req("GetSceneItemId", {"sceneName": self.scene,
                                                   "sourceName": DISPLAY_SOURCE})["sceneItemId"]
@@ -1639,7 +1916,7 @@ class ObsController:
                                {"window": str(cap.get("discord_app") or DISCORD_WINDOW), "priority": 2})
             self._mute(DISCORD_SOURCE, False)
         elif DISCORD_SOURCE in self._input_names():
-            self.req("RemoveInput", {"inputName": DISCORD_SOURCE})
+            self._remove_input(DISCORD_SOURCE)
         log.info("Separate app (%s): %s", app_exe(str(cap.get("discord_app") or DISCORD_WINDOW)),
                  "separate track" if want_discord else "off")
         # Discord is already part of the system sound, so it stays out of the full mix (no double sound)
@@ -1706,7 +1983,7 @@ class ObsController:
             self._mute(own, False)
         elif exists:
             if remove_when_off:
-                self.req("RemoveInput", {"inputName": own})
+                self._remove_input(own)
             else:
                 self._mute(own, True)
         log.info("%s: %s%s", title, "on" if want else "off", f" ({device})" if want and device != "default" else "")
@@ -1720,7 +1997,7 @@ class ObsController:
         if name is None:
             name, temp = PROBE_SOURCE, True
             if PROBE_SOURCE in self._input_names():
-                self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                self._remove_input(PROBE_SOURCE)
             self.req("CreateInput", {"sceneName": self.scene, "inputName": PROBE_SOURCE, "inputKind": kind,
                                      "inputSettings": {}, "sceneItemEnabled": False})
         try:
@@ -1729,7 +2006,7 @@ class ObsController:
         finally:
             if temp:
                 try:
-                    self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                    self._remove_input(PROBE_SOURCE)
                 except OBSSDKRequestError:
                     pass
         return [(str(i.get("itemName")), str(i.get("itemValue"))) for i in items if i.get("itemEnabled", True)]
@@ -1742,7 +2019,7 @@ class ObsController:
         if name is None:
             name, temp = PROBE_SOURCE, True
             if PROBE_SOURCE in self._input_names():
-                self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                self._remove_input(PROBE_SOURCE)
             self.req("CreateInput", {"sceneName": self.scene, "inputName": PROBE_SOURCE, "inputKind": kind,
                                      "inputSettings": {}, "sceneItemEnabled": False})
         try:
@@ -1751,19 +2028,20 @@ class ObsController:
         finally:
             if temp:
                 try:
-                    self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                    self._remove_input(PROBE_SOURCE)
                 except OBSSDKRequestError:
                     pass
         return [(str(i.get("itemName")), str(i.get("itemValue"))) for i in items
                 if i.get("itemEnabled", True) and i.get("itemValue")]
 
     def list_obs_monitors(self) -> list[str]:
-        try:
-            items = self.req("GetInputPropertiesListPropertyItems", {
-                "inputName": DISPLAY_SOURCE, "propertyName": "monitor_id"}).get("propertyItems", [])
-        except OBSSDKRequestError:
-            return []
+        items = self._monitor_items()
+        self.monitor_ids = [str(i.get("itemValue")) for i in items]
         return [str(i.get("itemName")) for i in items]
+
+    def monitor_id(self, index: int) -> str:
+        """Id of a display from the last list_obs_monitors(), "" if it is not known"""
+        return self.monitor_ids[index - 1] if 1 <= index <= len(self.monitor_ids) else ""
 
     # settings that change the encoder, video or buffer itself: OBS only accepts them while the buffer is stopped
     RESTART_KEYS = {
@@ -1783,12 +2061,13 @@ class ObsController:
                     out.append(f"{sec}.{k}")
         return out
 
-    def _monitor_size(self, index: int) -> tuple[int, int] | None:
+    def _monitor_size(self, cap: dict) -> tuple[int, int] | None:
         try:
-            names = self.list_obs_monitors()
+            items = self._monitor_items()
         except ObsError:
             return None
-        parsed = [MONITOR_RE.search(n) for n in names]
+        index = self._display_place(cap, items)
+        parsed = [MONITOR_RE.search(str(i.get("itemName"))) for i in items]
         m = None
         if index >= 1 and index <= len(parsed):
             m = parsed[index - 1]
@@ -1802,7 +2081,7 @@ class ObsController:
         old_mon = int(self.cfg["capture"].get("monitor", 0))
         new_mon = int(cfg["capture"].get("monitor", 0))
         if old_mon != new_mon and self.connected and self.base_size:
-            size = self._monitor_size(new_mon)
+            size = self._monitor_size(cfg["capture"])
             if size and size != tuple(self.base_size):
                 reasons.append("capture.monitor (different resolution)")
         return reasons
@@ -1815,26 +2094,43 @@ class ObsController:
         Returns "none", "live" or "restart" """
         with self._start_lock:
             old = self.cfg
+            # status() asks OBS, so a connection that broke a moment ago is noticed here and not half-way.
+            # A short drop is no reason to restart OBS and lose the buffer
+            if not self.status()["connected"]:
+                try:
+                    self.ensure_connected(timeout=3)
+                except ObsError as e:
+                    log.info("Applying settings without a connection to OBS: %s", e)
             restart = self.buffer_restart_reasons(cfg)
             live = self._changed(old, cfg, self.LIVE_KEYS)
+            left = ["a change that did not go through before"] if self.unfinished else []
+            if self.unfinished == "all":
+                restart = restart or left
+            else:
+                live = live or left
+            folder = clips_dir(cfg)
             self.cfg = cfg
-            self.clips_dir = resolve_path(cfg["replay"]["clips_dir"])
-            self.clips_dir.mkdir(parents=True, exist_ok=True)
-            self.buffer_mb = estimate_buffer_mb(cfg)
+            self.buffer_mb = estimate_buffer_mb(cfg, self.base_size)
+            if self.connected and not restart and folder != self.clips_dir:
+                self.set_output_dir(folder)
             if not self.connected:
+                if not self.exe.exists() or not (restart or live):
+                    log.info("Settings saved, OBS gets them at its next start")
+                    return "none"
                 mode = "start"
             elif restart:
                 log.info("Restarting the replay buffer to apply: %s", ", ".join(restart))
-                self.ready = False
+                self.clips_dir = folder
+                self.ready, self.unfinished, self._finish_left = False, "all", 3
                 self.configure()
-                self.ready = True
+                self.ready, self.unfinished = True, ""
                 log.info("Settings applied")
                 return "restart"
             elif live:
                 log.info("Applying live, the buffer keeps recording: %s", ", ".join(live))
-                base = self._setup_display()
-                self._fit_display(base)
-                self._setup_audio()
+                self.unfinished, self._finish_left = "live", 3
+                self._apply_live()
+                self.unfinished = ""
                 log.info("Settings applied")
                 return "live"
             else:
@@ -1843,6 +2139,28 @@ class ObsController:
         if mode == "start":
             self.start()
         return "restart"
+
+    def _apply_live(self) -> None:
+        """Display, cursor and sound: OBS takes them while the buffer is recording"""
+        self._setup_display()
+        self._fit_display()
+        self._setup_audio()
+
+    def set_output_dir(self, folder: Path) -> None:
+        """Another folder for clips while the buffer is recording. The replay buffer looks up its folder at every save,
+        so it gets the new one without a restart, and the profile keeps it for the next start. If OBS refuses, it
+        goes on writing to the old folder and replay.py moves the clips from there"""
+        try:
+            for out in self.req("GetOutputList").get("outputs", []):
+                if out.get("outputKind") == "replay_buffer":
+                    self.req("SetOutputSettings", {"outputName": out["outputName"],
+                                                   "outputSettings": {"directory": str(folder)}})
+            self.req("SetProfileParameter", {"parameterCategory": "AdvOut", "parameterName": "RecFilePath",
+                                             "parameterValue": str(folder)})
+            self.clips_dir = folder
+            log.info("OBS writes to %s now", folder)
+        except OBSSDKRequestError as e:
+            log.info("OBS keeps its folder until the buffer restarts, clips are moved from it: %s", e)
 
     def _mute(self, name: str, muted: bool) -> None:
         try:

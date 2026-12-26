@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import faulthandler
 import logging
 import os
 import logging.handlers
@@ -13,7 +14,7 @@ import time
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QMediaPlayer
@@ -25,6 +26,7 @@ import components
 import hotkey as hk
 import i18n
 from i18n import tr, tr_error
+import media
 import obs_controller as oc
 import replay
 from gui import theme as th
@@ -190,8 +192,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.cfg = cfg
         self.ctrl = oc.get_controller(cfg)
-        self.saving = False
-        self.starting = False
+        self._saves = 0  # clips being saved now
+        self._starts = 0  # starts and restarts of OBS in progress
         self.closing = False
         self._restart = False  # start a new copy once this one is closing (language change)
         self.quitting = False  # Quit from the tray menu: the close button only hides the window to the tray
@@ -199,6 +201,12 @@ class MainWindow(QMainWindow):
         self.instance_server = None  # QLocalServer answering second launches, see main()
         self._status_busy = False
         self._reconnect_at = 0.0
+        self._idle_until = 0.0
+        self._to_open: Entry | None = None
+        # the background tasks mostly wait (ffmpeg, OBS): on a small CPU an export and a recognition must not take all
+        # the threads, or saving a clip would wait for them
+        pool = QThreadPool.globalInstance()
+        pool.setMaxThreadCount(max(16, pool.maxThreadCount()))
         self._trouble_since: float | None = None  # OBS runs but does not answer or record since then
         self._devices_loaded = False
         self.hotkey: hk.GlobalHotkey | None = None
@@ -324,6 +332,7 @@ class MainWindow(QMainWindow):
         self.settings.level_source = lambda role: self.ctrl.level(names[role]) if self.ctrl.connected else None
         self.home.level_source = self.settings.level_source  # live sound level in the Home "Sound" chips
         self.settings.volume_preview = self.ctrl.set_volume
+        self.settings.hotkey.recording.connect(self._hotkey_recorded)
         self.hotkeyPressed.connect(self._hotkey_save)
         bridge.line.connect(self.logpage.append_log)
         self._last_list = "library"
@@ -333,14 +342,26 @@ class MainWindow(QMainWindow):
         self._register_hotkey()
 
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.poll_status)
+        self.timer.timeout.connect(self._tick)
         self.timer.start(2000)
+        for want, used in zip(self.store.chosen(), self.store.folders()):
+            if want != used:
+                self.toast.show_message(tr("Folder {folder} is not available now, clips go to {other}")
+                                        .format(folder=want, other=used), "warn", ms=15000)
         if oc.config_error:
             self.toast.show_message(tr("config.toml has an error, default settings are used: {msg}")
                                     .format(msg=oc.config_error), "warn", ms=15000)
         self._make_tray()
         self.settings.trayChanged.connect(lambda on: oc.save_user_settings({"gui": {"close_to_tray": on}}))
         self.start_obs()
+
+    @property
+    def saving(self) -> bool:
+        return self._saves > 0
+
+    @property
+    def starting(self) -> bool:
+        return self._starts > 0
 
     # ---------- tray ----------
     def _make_tray(self):
@@ -395,8 +416,8 @@ class MainWindow(QMainWindow):
                                   app_icon(), 6000)
 
     def _notify_hidden(self, text: str, error: bool = False):
-        """A save finished while the window is hidden: the sidebar toast is not visible, use the tray"""
-        if self.tray is not None and not self.isVisible():
+        """A save finished while the window is hidden or minimized: the sidebar toast is not visible, use the tray"""
+        if self.tray is not None and (not self.isVisible() or self.isMinimized()):
             self.tray.showMessage("Screen Replay", text,
                                   QSystemTrayIcon.Critical if error else QSystemTrayIcon.Information, 4000)
 
@@ -408,7 +429,7 @@ class MainWindow(QMainWindow):
         if page in ("home", "library"):
             self._last_list = page
         if self.stack.currentWidget() is self.player and page != "player":
-            self.player.player.pause()
+            self.player.unload()
         if page == "settings":
             self.settings.show_tab(tab or "capture")
         self.stack.setCurrentWidget(self.pages[page])
@@ -420,14 +441,29 @@ class MainWindow(QMainWindow):
             self.load_devices()
 
     def open_entry(self, e: Entry):
-        self.go("player")
-        self.player.load(e)
+        self._to_open = e
+
+        def opened(info=None):
+            if isinstance(info, media.MediaInfo):
+                e.info = info
+            if self._to_open is e and not self.closing:
+                self.go("player")
+                self.player.load(e)
+
+        if e.info is None:  # just saved, not read yet: without its tracks it would open as a plain video with one sound
+            run_bg(media.probe, e.path, on_done=opened, on_error=lambda _: opened())
+        else:
+            opened()
 
     def open_path(self, path: Path):
         self.store.rescan()
         e = self.store.entries.get(str(path))
         if e is None:
-            st = path.stat()
+            try:
+                st = path.stat()
+            except OSError:
+                self.toast.show_message(tr("{name} is not there any more").format(name=path.name), "warn")
+                return
             e = Entry(path, "edit", st.st_size, st.st_mtime)
         self.open_entry(e)
 
@@ -534,7 +570,7 @@ class MainWindow(QMainWindow):
     def start_obs(self, restart: bool = False):
         if self.starting:
             return
-        self.starting = True
+        self._starts += 1
         self._show_state("starting")
 
         def work():
@@ -545,7 +581,7 @@ class MainWindow(QMainWindow):
             self.ctrl.start()
 
         def done(_=None):
-            self.starting = False
+            self._starts -= 1
             self.poll_status()
             self.load_devices()
 
@@ -589,6 +625,7 @@ class MainWindow(QMainWindow):
         self._removing_obs = True  # keeps the status poll from reconnecting meanwhile
 
         def work():
+            self._wait_save()
             self.ctrl.kill_portable_obs()
             components.remove_obs(self.ctrl.obs_dir if self.ctrl.obs_dir.exists() else None)
 
@@ -609,6 +646,11 @@ class MainWindow(QMainWindow):
 
         run_bg(work, on_done=done, on_error=failed)
 
+    def _tick(self):
+        # every look for a closed OBS starts tasklist.exe, so then it is enough once in a while
+        if self._side_state != "stopped" or time.monotonic() >= self._idle_until:
+            self.poll_status()
+
     def poll_status(self):
         if self._status_busy or self.closing or getattr(self, "_removing_obs", False):
             return
@@ -627,6 +669,17 @@ class MainWindow(QMainWindow):
                     st = self.ctrl.status()
                 except Exception:
                     pass
+            if st["connected"] and self.ctrl.unfinished:  # it answered only after the start had given up on it
+                try:
+                    self.ctrl.finish_setup()
+                    st = self.ctrl.status()
+                except Exception as e:  # noqa: BLE001 - tried again a few times
+                    log.warning("Could not complete the setup of OBS: %s", e)
+            if st["connected"]:
+                try:
+                    st["display"] = self.ctrl.follow_display()
+                except Exception as e:  # noqa: BLE001 - finish_setup() does the rest
+                    log.warning("Could not switch to the chosen display: %s", e)
             return st
 
         def done(st):
@@ -635,12 +688,25 @@ class MainWindow(QMainWindow):
                 return
             state = ("recording" if st["buffer"] else "connected" if st["connected"]
                      else "running" if st["running"] else "stopped")
+            self._idle_until = time.monotonic() + 6
             self._show_state(state)
+            if st.get("display"):
+                self._display_back(st["display"])
 
         def failed(_):
             self._status_busy = False
 
         run_bg(work, on_done=done, on_error=failed)
+
+    def _display_back(self, name: str):
+        log.info("The chosen display is on again and is recorded now: %s", name)
+        text, full = tr("The chosen display is on again and is being recorded"), ()
+        if self.ctrl.monitor_size != self.ctrl.base_size:
+            text += ". " + tr("The size of the picture stays the same until OBS restarts")
+            full = (tr("Restart OBS"), self.restart_obs)
+        self.toast.show_message(text, "ok", *full, ms=15000)
+        self._notify_hidden(text)
+        self.load_devices(force=True)
 
     def _show_state(self, state: str):
         c = th.theme.c
@@ -696,38 +762,50 @@ class MainWindow(QMainWindow):
             self._devices_loaded = True
             self.settings.set_devices(outs, ins)
             self.settings.set_apps(apps)
-            self.settings.set_displays(mons or None)
+            self.settings.set_displays(mons or None, int(self.cfg["capture"].get("monitor", 0)))
             self.home.set_obs_displays(mons or None)
 
         run_bg(work, on_done=done, on_error=lambda m: log.warning("Could not read devices: %s", m))
 
     # ---------- saving ----------
     def save_clip(self, minutes: float):
-        if self.saving:
+        if self.saving and str(self.cfg["replay"].get("on_busy", "reject")).lower() != "queue":
             self.toast.show_message(tr("A clip is already being saved"), "warn")
             return
-        self.saving = True
+        self._saves += 1
         self.home.set_saving(True)
 
         def done(res: replay.SaveResult):
-            self.saving = False
-            self.home.set_saving(False)
+            self._saves -= 1
+            self.home.set_saving(self.saving)
             self.store.rescan()
             self.toast.show_message(save_message(res), "warn" if res.truncated else "ok", tr("Open"),
                                     lambda: self.open_path(res.path))
             self._notify_hidden(save_message(res))
 
         def failed(msg):
-            self.saving = False
-            self.home.set_saving(False)
+            self._saves -= 1
+            self.home.set_saving(self.saving)
             log.error("Save failed: %s", msg)
             self.toast.show_message(tr("Save failed: {msg}").format(msg=tr_error(msg)), "error", ms=8000)
             self._notify_hidden(tr("Save failed: {msg}").format(msg=tr_error(msg)), error=True)
 
         run_bg(replay.save_last_ex, minutes * 60, controller=self.ctrl, on_done=done, on_error=failed)
 
+    def _wait_save(self, limit: float = 600):
+        """Background work that closes or restarts OBS: a clip that is being saved must get out of it first"""
+        if self.saving:
+            log.info("Waiting for the current save to finish…")
+        limit += time.monotonic()
+        while self.saving and time.monotonic() < limit:
+            time.sleep(0.1)
+
     def _hotkey_save(self):
         self.save_clip(self.home.selected_minutes())
+
+    def _hotkey_recorded(self, on: bool):
+        if self.hotkey:  # the keys pressed for a new combination must not save a clip
+            self.hotkey.paused = on
 
     def _register_hotkey(self):
         if self.hotkey:
@@ -750,8 +828,21 @@ class MainWindow(QMainWindow):
     }
 
     def apply_settings(self, updates: dict) -> bool:
+        display = updates.get("capture", {}).get("monitor")
+        if display is not None and display != int(self.cfg["capture"].get("monitor", 0)):
+            updates["capture"]["monitor_id"] = self.ctrl.monitor_id(display)
         new_cfg = copy.deepcopy(self.cfg)
         oc._deep_merge(new_cfg, copy.deepcopy(updates))
+        for sec, key in (("replay", "clips_dir"), ("gui", "edits_dir")):
+            folder = oc.resolve_path(new_cfg[sec][key])
+            if folder != oc.resolve_path(self.cfg[sec][key]):
+                try:
+                    oc.check_folder(folder)
+                except OSError as e:
+                    self.toast.show_message(tr("Clips cannot be saved to {folder}: {e}").format(folder=folder, e=e),
+                                            "error", ms=9000)
+                    self.settings._set_dirty(True)
+                    return False
         reasons = []
         try:
             reasons = self.ctrl.buffer_restart_reasons(new_cfg)
@@ -769,7 +860,13 @@ class MainWindow(QMainWindow):
                 self.settings._set_dirty(True)
                 return False
 
-        oc.save_user_settings(updates)
+        try:
+            oc.save_user_settings(updates)
+        except OSError as e:
+            log.error("Could not save the settings: %s", e)
+            self.toast.show_message(tr("Could not save the settings: {e}").format(e=e), "error", ms=9000)
+            self.settings._set_dirty(True)
+            return False
         old_hotkey = self.cfg["gui"].get("hotkey")
         self.cfg = oc.load_config()
         self.store.set_config(self.cfg)
@@ -777,12 +874,17 @@ class MainWindow(QMainWindow):
         self.settings.load(self.cfg)
         if self.cfg["gui"].get("hotkey") != old_hotkey:
             self._register_hotkey()
-        if reasons or not self.ctrl.connected:
-            self.starting = True
+        restarts = bool(reasons) or not self.ctrl.connected
+        if restarts:
+            self._starts += 1
             self._show_state("starting")
 
+        def work():
+            self._wait_save()
+            return self.ctrl.apply_config(self.cfg)
+
         def done(mode):
-            self.starting = False
+            self._starts -= restarts
             self.poll_status()
             msg = {"none": tr("Settings saved"), "live": tr("Settings applied, recording continues"),
                    "restart": tr("Settings applied, replay buffer restarted")}.get(mode, tr("Settings applied"))
@@ -791,12 +893,12 @@ class MainWindow(QMainWindow):
                 self.load_devices(force=True)
 
         def failed(msg):
-            self.starting = False
+            self._starts -= restarts
             self.poll_status()
             log.error("Could not apply settings: %s", msg)
             self.toast.show_message(tr("Could not apply settings: {msg}").format(msg=tr_error(msg)), "error", ms=9000)
 
-        run_bg(self.ctrl.apply_config, self.cfg, on_done=done, on_error=failed)
+        run_bg(work, on_done=done, on_error=failed)
         return True
 
     def _quick_display(self, idx: int):
@@ -815,6 +917,7 @@ class MainWindow(QMainWindow):
             self._to_tray()
             return
         self.closing = True
+        _end_within(780 if self.saving else 240)  # when even the timer below cannot run
         if self.tray is not None:
             self.tray.hide()
         if self.instance_server is not None:  # from now on a new launch waits for our exit instead of waking us
@@ -830,16 +933,18 @@ class MainWindow(QMainWindow):
             self.hotkey.stop()
 
         def work():
-            limit = time.monotonic() + float(self.cfg["replay"].get("save_timeout", 30)) + 120
-            if self.saving:
-                log.info("Waiting for the current save to finish before exit…")
-            while self.saving and time.monotonic() < limit:
-                time.sleep(0.2)
-            self.ctrl.shutdown()
+            try:
+                self._wait_save()
+                limit = time.monotonic() + 5
+                while self.player.exporting and time.monotonic() < limit:  # a cancelled export removes its file
+                    time.sleep(0.05)
+                self.ctrl.shutdown()
+            finally:
+                _end_within(15)  # OBS is closed, nothing is left to wait for
 
         run_bg(work, on_done=lambda _: QApplication.quit(), on_error=lambda _: QApplication.quit())
         # safety net: never stay alive without a window if the shutdown work gets stuck
-        QTimer.singleShot(int((float(self.cfg["replay"].get("save_timeout", 30)) + 180) * 1000), QApplication.quit)
+        QTimer.singleShot((720 if self.saving else 180) * 1000, QApplication.quit)
 
 
 # ---------- single instance ----------
@@ -1033,6 +1138,26 @@ def _listen_for_second_launch(win) -> QLocalServer:
     return server
 
 
+def _end_within(sec: float) -> None:
+    """The process ends after this time at the latest, even when the window thread or Python itself is stuck: a copy that
+    never ends keeps the next one waiting for ever. Where it was stuck is written to app.log"""
+    stream = next((h.stream for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler)), None)
+    if stream is not None:
+        faulthandler.dump_traceback_later(sec, exit=True, file=stream)
+
+
+def _end_process(code: int) -> None:
+    """os._exit runs the exit code of every loaded DLL after Windows has killed all other threads, and one that waits for
+    such a thread never returns. TerminateProcess has no such step (Microsoft's advice for this case)"""
+    if sys.platform == "win32":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.TerminateProcess(k32.GetCurrentProcess(), code)
+    os._exit(code)
+
+
 def main() -> None:
     oc.enable_dpi_awareness()
     if sys.platform == "win32":  # own taskbar entry with our icon instead of the python.exe one
@@ -1086,7 +1211,7 @@ def main() -> None:
     # worker (thread pool tasks such as thumbnails / ffmpeg probes, Qt multimedia threads) and an old copy
     # was seen hanging there for hours with the window gone, holding the single-instance mutex
     logging.shutdown()
-    os._exit(code)
+    _end_process(code)
 
 
 if __name__ == "__main__":

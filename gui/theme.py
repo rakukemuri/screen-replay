@@ -349,7 +349,9 @@ class ThemeManager:
         self._buttons.append((weakref.ref(button), name, role, size, role_on))
 
     def on_change(self, fn) -> None:
-        self._listeners.append(fn)
+        """fn runs after every change of the theme. A method is held weakly: a widget that is gone must not stay in
+        memory because of it"""
+        self._listeners.append(weakref.WeakMethod(fn) if hasattr(fn, "__self__") else lambda: fn)
 
     # ---------- theme ----------
 
@@ -389,11 +391,15 @@ class ThemeManager:
                 except RuntimeError:  # widget already deleted on the C++ side
                     pass
         self._buttons = alive
-        for fn in list(self._listeners):
+        for ref in list(self._listeners):
+            fn = ref()
             try:
-                fn()
-            except RuntimeError:
+                if fn is not None:
+                    fn()
+                    continue
+            except RuntimeError:  # widget already deleted on the C++ side
                 pass
+            self._listeners.remove(ref)
 
 
 theme = None  # created in main after QApplication

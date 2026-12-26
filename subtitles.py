@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -164,6 +165,38 @@ def _popen(args: list[str], **kw) -> subprocess.Popen:
     return proc
 
 
+def _kill_on_cancel(proc: subprocess.Popen, cancel: threading.Event | None,
+                    unless: threading.Event | None = None) -> None:
+    """Cancel works at once, also while the process says nothing for minutes (pip downloads, a model loads).
+    unless: set while the process must not be stopped half-way"""
+    def watch():
+        while proc.poll() is None:
+            if not cancel.wait(0.2):
+                continue
+            if unless is None or not unless.is_set():
+                proc.kill()
+                return
+            time.sleep(0.2)
+    if cancel is not None:
+        threading.Thread(target=watch, daemon=True).start()
+
+
+_locks = {"pip": threading.Lock(), **{key: threading.Lock() for key in MODELS}}
+
+
+@contextmanager
+def _alone(what: str, cancel: threading.Event | None):
+    """One installation, and one download of a model, at a time: Settings and the editor can both ask for it, and two
+    at once spoil each other's files"""
+    while not _locks[what].acquire(timeout=0.2):
+        if cancel and cancel.is_set():
+            raise Cancelled()
+    try:
+        yield
+    finally:
+        _locks[what].release()
+
+
 # ---------------------------------------------------------------------------
 # installed build: a private Python for the speech engines
 # ---------------------------------------------------------------------------
@@ -189,16 +222,22 @@ def _fetch_file(url: str, dst: Path, cancel) -> None:
     os.replace(tmp, dst)
 
 
+def _runtime_unpacked() -> bool:
+    """python.exe alone may be left by an unpacking that was interrupted: the ._pth file is changed at the end"""
+    return (RUNTIME_DIR / "python.exe").exists() and any(
+        "import site" in p.read_text(encoding="utf-8").splitlines() for p in RUNTIME_DIR.glob("python*._pth"))
+
+
 def ensure_runtime(status=None, cancel=None) -> None:
     """./runtime/python.exe with pip (embeddable Python from python.org)"""
     import zipfile
     py = RUNTIME_DIR / "python.exe"
-    if py.exists() and (RUNTIME_DIR / "Lib" / "site-packages" / "pip").is_dir():
+    if _runtime_unpacked() and (RUNTIME_DIR / "Lib" / "site-packages" / "pip").is_dir():
         return
     log.info("Preparing the runtime Python %s for speech recognition", _PY_VER)
     if status:
         status("Python " + _PY_VER)
-    if not py.exists():
+    if not _runtime_unpacked():
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         zpath = RUNTIME_DIR / "python-embed.zip"
         try:
@@ -226,8 +265,11 @@ def ensure_runtime(status=None, cancel=None) -> None:
         status("pip")
     proc = _popen([str(py), str(getpip), "--no-warn-script-location", "--disable-pip-version-check"],
                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(RUNTIME_DIR))
+    _kill_on_cancel(proc, cancel)
     out = proc.communicate()[0].decode("utf-8", errors="ignore")
     getpip.unlink(missing_ok=True)
+    if cancel and cancel.is_set():
+        raise Cancelled()
     if proc.returncode != 0:
         raise SubtitlesError("pip install failed:\n" + "\n".join(out.strip().splitlines()[-15:]))
     log.info("Runtime Python ready")
@@ -236,6 +278,12 @@ def ensure_runtime(status=None, cancel=None) -> None:
 def install(status: Callable[[str], None] | None = None, cancel: threading.Event | None = None,
             key: str | None = None) -> None:
     """pip install of the packages of the model's engine into the program's environment"""
+    with _alone("pip", cancel):
+        if not installed(key):  # else another job has just done it
+            _install(status, cancel, key)
+
+
+def _install(status, cancel, key) -> None:
     if FROZEN:
         ensure_runtime(status, cancel)
     if engine(key) == "sherpa":
@@ -262,21 +310,23 @@ def _pip(pkgs: list[str], status, cancel) -> None:
             "--upgrade-strategy", "only-if-needed"] + pkgs
     log.info("pip install %s", " ".join(pkgs))
     proc = _popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    writing = threading.Event()  # half of a package would look installed and never work
+    _kill_on_cancel(proc, cancel, unless=writing)
     tail: list[str] = []
     for raw in proc.stdout:
-        if cancel and cancel.is_set():
-            proc.kill()
-            proc.wait()
-            raise Cancelled()
         line = raw.decode("utf-8", errors="ignore").rstrip()
         if not line:
             continue
         tail = (tail + [line])[-15:]
+        if line.startswith("Installing collected packages"):
+            writing.set()
         m = re.match(r"\s*(Collecting|Downloading|Installing collected packages)\s*:?\s*(\S+)?", line)
         if m and status:
             status(m.group(2) or m.group(1))
         log.debug("pip: %s", line)
     proc.wait()
+    if cancel and cancel.is_set():
+        raise Cancelled()
     if proc.returncode != 0:
         raise SubtitlesError("pip install failed:\n" + "\n".join(tail))
 
@@ -335,6 +385,8 @@ def transcribe(src: Path, tracks: dict[str, int], ffmpeg: str, language: str | N
     global _cuda_broken
     if not tracks:
         return []
+    if not model_ready():
+        download(_model, progress, cancel)
     devices = ["cpu"] if _cuda_broken or engine() == "sherpa" else ["cuda", "cpu"]
     last_err = ""
     for device in devices:
@@ -370,7 +422,9 @@ def _run_worker(src, tracks, ffmpeg, language, device, progress, cancel) -> list
 def download(key: str, progress: Callable[[float, str], None] | None = None,
              cancel: threading.Event | None = None) -> None:
     """Downloads a model into ./models (in the worker process, so Cancel can stop it at once)"""
-    _run_job({"download": key}, progress, cancel, "download")
+    with _alone(key, cancel):
+        if not model_ready(key):  # else another job has just done it
+            _run_job({"download": key}, progress, cancel, "download")
 
 
 def _worker_script() -> Path:
@@ -383,11 +437,13 @@ def _worker_script() -> Path:
 def _run_job(job: dict, progress, cancel, device: str) -> list[dict]:
     """Runs the worker with a job, passes its progress on, returns its other messages"""
     if FROZEN:
-        ensure_runtime(None, cancel)
+        with _alone("pip", cancel):
+            ensure_runtime(None, cancel)
     args = [python_exe(), str(_worker_script()), "--worker", json.dumps(job)]
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", HF_HUB_DISABLE_TELEMETRY="1",
                HF_HUB_DISABLE_SYMLINKS_WARNING="1", SCREEN_REPLAY_DIR=str(APP_DIR))
     proc = _popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=str(APP_DIR))
+    _kill_on_cancel(proc, cancel)
     err_chunks: list[bytes] = []
     t = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
     t.start()
@@ -873,7 +929,7 @@ def energy_vad(audio, frame: float = 0.03, min_gap: float = 0.5, pad: float = 0.
 
 def _good(seg) -> bool:
     text = seg.text.strip()
-    if not text or _HALLUCINATIONS.search(text):
+    if not text or (len(text) <= 100 and _HALLUCINATIONS.search(text)):  # a long one is checked line by line
         return False
     if seg.no_speech_prob > 0.6 and seg.avg_logprob < -0.8:
         return False
@@ -1137,7 +1193,8 @@ def _worker(job: dict) -> int:
                 if not words:
                     words = [(seg.start, seg.end, " " + seg.text.strip())]
                 for c in split_words(words, who):
-                    _emit(cue=asdict(c))
+                    if not _HALLUCINATIONS.search(c.text):
+                        _emit(cue=asdict(c))
             _emit(progress=(k + 1) / n, stage=device)
         return 0
     except Exception as e:  # reported to the client, which falls back to the CPU

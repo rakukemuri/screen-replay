@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import re
 import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
@@ -20,9 +22,10 @@ from PySide6.QtCore import QUrl
 
 import media
 import obs_controller as oc
+import replay
 import subtitles
 
-from i18n import tr, tr_count
+from i18n import tr, tr_count, tr_error
 
 from . import theme as th
 from .widgets import PageHeader, Segmented, run_bg
@@ -51,6 +54,7 @@ class Entry:
     sprite_tried: bool = False
     sprite_frames: int = 0
     busy: bool = False
+    failed: bool = False  # ffmpeg could not read it
 
     @property
     def sprite(self) -> QPixmap | None:
@@ -74,9 +78,17 @@ class Entry:
         return hashlib.sha1(f"{self.path}|{self.size}|{int(self.mtime)}".encode()).hexdigest()[:16]
 
 
+def when_text(mtime: float) -> str:
+    return datetime.fromtimestamp(mtime).strftime(tr("%d %b %Y, %H:%M"))  # month names come out in English only
+
+
+def size_text(n: int) -> str:
+    num, unit = media.human_size(n).split(" ")
+    return f"{num} {tr(unit)}"
+
+
 def open_in_explorer(path: Path) -> None:
     import subprocess
-    import os
     if os.name == "nt":
         subprocess.Popen(["explorer", "/select,", str(path)])
     else:
@@ -100,29 +112,48 @@ class LibraryStore(QObject):
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(800)
         self._debounce.timeout.connect(self.rescan)
+        self._later = QTimer(self)  # looks again at files that are still being written
+        self._later.setSingleShot(True)
+        self._later.setInterval(3000)
+        self._later.timeout.connect(self.rescan)
+        self._save_soon = QTimer(self)  # one write for a whole batch of new clips
+        self._save_soon.setSingleShot(True)
+        self._save_soon.setInterval(1500)
+        self._save_soon.timeout.connect(self._save_cache)
+        self._watched: tuple[Path, ...] = ()
         self._cache = self._load_cache()
         self._swept = False
         self.set_config(cfg)
 
     # ---------- folders ----------
-    def folders(self) -> tuple[Path, Path]:
+    def chosen(self) -> tuple[Path, Path]:
         return oc.resolve_path(self.cfg["replay"]["clips_dir"]), oc.resolve_path(self.cfg["gui"]["edits_dir"])
+
+    def folders(self) -> tuple[Path, Path]:
+        """Where the clips really are: a default folder stands in for a chosen one that is not available"""
+        try:
+            return oc.clips_dir(self.cfg), oc.edits_dir(self.cfg)
+        except OSError:
+            return self.chosen()
 
     def set_config(self, cfg: dict) -> None:
         self.cfg = cfg
+        self.rescan()
+
+    def _watch(self, folders: tuple[Path, ...]) -> None:
         if self.watcher.directories():
             self.watcher.removePaths(self.watcher.directories())
-        for d in self.folders():
-            d.mkdir(parents=True, exist_ok=True)
+        for d in set(folders):
             self.watcher.addPath(str(d))
-        self.rescan()
+        self._watched = folders
 
     # ---------- cache ----------
     def _load_cache(self) -> dict:
         try:
-            return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            cache = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
+        return cache if isinstance(cache, dict) else {}
 
     def _save_cache(self) -> None:
         try:
@@ -172,12 +203,14 @@ class LibraryStore(QObject):
                 except OSError:
                     pass
         if self._cache.pop(e.key, None) is not None:
-            self._save_cache()
+            self._save_soon.start()
         self.entries.pop(str(e.path), None)
 
     # ---------- scanning ----------
     def rescan(self) -> None:
-        clips, edits = self.folders()
+        clips, edits = folders = self.folders()
+        if folders != self._watched:
+            self._watch(folders)
         found: dict[str, Entry] = {}
         recent = False
         now = time.time()
@@ -187,13 +220,13 @@ class LibraryStore(QObject):
             except OSError:
                 continue
             for p in files:
-                if p.suffix.lower() not in media.VIDEO_EXTS or not p.is_file():
+                if p.suffix.lower() not in media.VIDEO_EXTS or replay.in_progress(p) or not p.is_file():
                     continue
                 try:
                     st = p.stat()
                 except OSError:
                     continue
-                if now - st.st_mtime < 2.5:  # still being written by OBS or ffmpeg
+                if -60 < now - st.st_mtime < 2.5:  # still being written by OBS or ffmpeg
                     recent = True
                     continue
                 k = kind
@@ -205,15 +238,17 @@ class LibraryStore(QObject):
                     found[key] = old
                 else:
                     found[key] = Entry(p, k, st.st_size, st.st_mtime)
+        same = found.keys() == self.entries.keys() and all(self.entries[k] is e for k, e in found.items())
         self.entries = found
-        self.changed.emit()
+        if not same:  # a reset of the lists drops the selection
+            self.changed.emit()
         for e in found.values():
             self._ensure_loaded(e)
-        if found and not self._swept:
+        if found and not self._swept and folders == self.chosen():
             self._swept = True
             self._sweep_cache()
         if recent:
-            QTimer.singleShot(3000, self.rescan)
+            self._later.start()
 
     def _ensure_loaded(self, e: Entry) -> None:
         if e.busy:
@@ -228,9 +263,11 @@ class LibraryStore(QObject):
 
         def work():
             info = None
-            if cached:
-                info = media.MediaInfo(**{**cached, "path": e.path})
-            elif need_info:
+            try:
+                info = media.MediaInfo(**{**cached, "path": e.path}) if cached else None
+            except TypeError:  # written by another version
+                pass
+            if info is None and need_info:
                 info = media.probe(e.path)
             dur = (info or e.info).duration if (info or e.info) else 0
             thumb_p = THUMBS / f"{e.key}.jpg"
@@ -248,20 +285,22 @@ class LibraryStore(QObject):
                 e.info = info
                 d = asdict(info)
                 d.pop("path", None)
-                self._cache[e.key] = d
-                self._save_cache()
+                if self._cache.get(e.key) != d:
+                    self._cache[e.key] = d
+                    self._save_soon.start()
+            e.failed = not (e.info and e.info.vcodec)
             if thumb_p.exists():
                 e.thumb = QPixmap(str(thumb_p))
             e.sprite_tried = True
             if sprite_p.exists():
                 e.sprite_path = sprite_p
-                e.sprite_frames = SPRITE_FRAMES
+                e.sprite_frames = media.sprite_count(e.info.duration if e.info else 0, SPRITE_FRAMES)
             self.entryUpdated.emit(str(e.path))
 
         def failed(msg):
             e.busy = False
             e.thumb = e.thumb or QPixmap()
-            e.sprite_tried = True
+            e.sprite_tried = e.failed = True
             log.debug("Could not read %s: %s", e.path.name, msg)
             self.entryUpdated.emit(str(e.path))
 
@@ -281,10 +320,12 @@ class LibraryStore(QObject):
         return sum(e.size for e in self.entries.values())
 
     def rename(self, path: Path, new_name: str) -> Path:
+        if re.search(r'[<>:"/\\|?*\x00-\x1f]', new_name):
+            raise OSError('A file name cannot contain \\ / : * ? " < > |')
         if not new_name.lower().endswith(path.suffix.lower()):
             new_name += path.suffix
         dst = path.with_name(new_name)
-        if dst.exists():
+        if dst.exists() and os.path.normcase(dst) != os.path.normcase(path):  # only the letter case may change
             raise FileExistsError(f"{dst.name} already exists")
         old_subs = subtitles.cache_file(path)
         path.rename(dst)
@@ -438,7 +479,7 @@ class ClipDelegate(QStyledItemDelegate):
         meta_f.setWeight(QFont.Normal)
         p.setFont(meta_f)
         p.setPen(QColor(c["muted"]))
-        line1 = f"{datetime.fromtimestamp(e.mtime):%d %b %Y, %H:%M}  ·  {media.human_size(e.size)}"
+        line1 = f"{when_text(e.mtime)}  ·  {size_text(e.size)}"
         bits = []
         if e.info:
             if e.info.resolution:
@@ -447,7 +488,7 @@ class ClipDelegate(QStyledItemDelegate):
                 bits.append(f"{e.info.fps:g} fps")
             if e.info.vcodec:
                 bits.append(e.info.vcodec.upper())
-        line2 = "  ·  ".join(bits) if bits else "reading…"
+        line2 = "  ·  ".join(bits) if bits else tr("cannot be read") if e.failed else tr("reading…")
         p.drawText(QRectF(tx.left(), tx.bottom() + 2, tx.width(), 18), Qt.AlignLeft | Qt.AlignVCenter, line1)
         p.drawText(QRectF(tx.left(), tx.bottom() + 20, tx.width(), 18), Qt.AlignLeft | Qt.AlignVCenter, line2)
         p.restore()
@@ -545,6 +586,7 @@ class ClipView(QListView):
                             tr("Delete {n} clips").format(n=len(entries)) if len(entries) > 1 else tr("Delete"))
         a_ren.setEnabled(len(entries) == 1)
         act = m.exec(self.viewport().mapToGlobal(pos))
+        m.deleteLater()  # it would stay in memory after every right click
         if act == a_open:
             self.openRequested.emit(entries[0])
         elif act == a_show:
@@ -562,7 +604,7 @@ def rename_entry(parent: QWidget, store: LibraryStore, e: Entry) -> Path | None:
     try:
         return store.rename(e.path, name.strip())
     except OSError as ex:
-        QMessageBox.warning(parent, tr("Rename"), str(ex))
+        QMessageBox.warning(parent, tr("Rename"), tr_error(ex))
         return None
 
 
@@ -573,10 +615,15 @@ def delete_entries(parent: QWidget, store: LibraryStore, entries: list[Entry], b
     if before:
         before()
     failed = []
+    until = time.monotonic() + 1.5  # the player may need a moment to let go of a clip that was just open
     for e in entries:
         subs_file = subtitles.cache_file(e.path)  # its name needs the file, so before it is gone
-        res = QFile.moveToTrash(str(e.path))
-        ok = res[0] if isinstance(res, tuple) else bool(res)
+        while True:
+            res = QFile.moveToTrash(str(e.path))
+            ok = res[0] if isinstance(res, tuple) else bool(res)
+            if ok or not e.path.exists() or time.monotonic() > until:
+                break
+            time.sleep(0.1)
         if not ok and e.path.exists():
             failed.append(e.path.name)
         else:
@@ -653,7 +700,7 @@ class LibraryPage(QWidget):
 
     def _update_stats(self):
         n = len(self.store.entries)
-        self.stats.setText(tr_count(n, "clip") + f"  ·  {media.human_size(self.store.total_size())}")
+        self.stats.setText(tr_count(n, "clip") + f"  ·  {size_text(self.store.total_size())}")
         has = self.model.rowCount() > 0
         self.view.setVisible(has)
         self.empty.setVisible(not has)

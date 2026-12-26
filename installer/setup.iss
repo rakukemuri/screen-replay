@@ -51,7 +51,7 @@ ru.RemoveData=Удалить также скачанные компоненты 
 [Tasks]
 Name: "obs"; Description: "{cm:GetObs}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "autostart"; Description: "{cm:AutoStart}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:AutoStart}"; Flags: unchecked; Check: FreshInstall
 
 [Files]
 Source: "build\dist\Screen Replay\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -93,10 +93,12 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall(): Boolean;
+{ The setup remembers the tasks of the last time: an update would turn the start with Windows on again after it was
+  switched off in the program. Later it is only changed there }
+function FreshInstall(): Boolean;
 begin
-  QuitRunningCopy();
-  Result := True;
+  Result := not RegKeyExists(HKEY_CURRENT_USER,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B2F1C3E-8E4A-4D57-9A0B-5C1E2F7D9A41}_is1');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -104,8 +106,9 @@ var
   FindRec: TFindRec;
   App: String;
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then  { the user has confirmed: a cancelled uninstall must not close the program }
   begin
+    QuitRunningCopy();
     { the program itself may have added the startup entry }
     RegDeleteValue(HKEY_CURRENT_USER, '{#RunKey}', '{#AppName}');
     App := ExpandConstant('{app}');
@@ -127,6 +130,8 @@ begin
       DelTree(App + '\cache', True, True, True);
       DelTree(App + '\logs', True, True, True);
       DeleteFile(App + '\settings.json');
+      DeleteFile(App + '\settings.json.bak');
+      DeleteFile(App + '\settings.json.broken');
     end;
   end;
 end;

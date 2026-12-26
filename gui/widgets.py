@@ -1,6 +1,7 @@
 """Small reusable widgets and background-task helpers"""
 from __future__ import annotations
 
+import logging
 import traceback
 from typing import Any, Callable
 
@@ -14,6 +15,8 @@ from i18n import tr
 
 from . import theme as th
 
+log = logging.getLogger("screen_replay.widgets")
+
 # ---------------------------------------------------------------------------
 # background tasks
 # ---------------------------------------------------------------------------
@@ -25,15 +28,18 @@ class _Signals(QObject):
 
 
 class _Task(QRunnable):
-    def __init__(self, fn, args, kwargs, signals):
+    def __init__(self, fn, args, kwargs, signals, handled):
         super().__init__()
-        self.fn, self.args, self.kwargs, self.signals = fn, args, kwargs, signals
+        self.fn, self.args, self.kwargs, self.signals, self.handled = fn, args, kwargs, signals, handled
 
     def run(self):
         try:
             res = self.fn(*self.args, **self.kwargs)
         except Exception as e:  # noqa: BLE001
-            traceback.print_exc()
+            if self.handled:
+                traceback.print_exc()
+            else:  # nobody shows it, the log is the only place
+                log.exception("Background task failed")
             self.signals.failed.emit(str(e) or type(e).__name__)
         else:
             self.signals.done.emit(res)
@@ -57,7 +63,7 @@ def run_bg(fn: Callable, *args, on_done: Callable[[Any], None] | None = None,
         sig.failed.connect(on_error)
     sig.done.connect(finish)
     sig.failed.connect(finish)
-    (pool or QThreadPool.globalInstance()).start(_Task(fn, args, kwargs, sig))
+    (pool or QThreadPool.globalInstance()).start(_Task(fn, args, kwargs, sig, on_error is not None))
 
 
 # ---------------------------------------------------------------------------
@@ -231,8 +237,8 @@ class TrimTimeline(QWidget):
         self.update()
 
     def set_range(self, a: int, b: int):
-        a, b = sorted((max(0, int(a)), min(self.duration, int(b))))
-        if b - a < 200:
+        a, b = max(0, int(a)), min(self.duration, int(b))
+        if b - a < min(200, self.duration):
             return
         self.in_ms, self.out_ms = a, b
         self.rangeChanged.emit(a, b)
@@ -327,14 +333,15 @@ class TrimTimeline(QWidget):
     def mouseMoveEvent(self, e):
         x = e.position().x()
         self._hover_x = x
+        gap = min(500, self.duration)  # the shortest selection
         if self._drag == "seek":
             self.seekRequested.emit(self._ms(x))
         elif self._drag == "in":
-            self.in_ms = min(self._ms(x), self.out_ms - 500)
+            self.in_ms = max(0, min(self._ms(x), self.out_ms - gap))
             self.rangeChanged.emit(self.in_ms, self.out_ms)
             self.seekRequested.emit(self.in_ms)
         elif self._drag == "out":
-            self.out_ms = max(self._ms(x), self.in_ms + 500)
+            self.out_ms = min(self.duration, max(self._ms(x), self.in_ms + gap))
             self.rangeChanged.emit(self.in_ms, self.out_ms)
             self.seekRequested.emit(self.out_ms)
         else:
@@ -835,6 +842,7 @@ class HotkeyEdit(QLineEdit):
     layout: Alt + the key with "M"/"Ь" on it is always stored and shown as Alt+M.
     Esc cancels, Backspace/Delete without modifiers clears"""
     changed = Signal()
+    recording = Signal(bool)  # the field waits for a combination: the active hotkey must not save a clip now
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -881,6 +889,14 @@ class HotkeyEdit(QLineEdit):
 
     def keyReleaseEvent(self, e):
         e.accept()
+
+    def focusInEvent(self, e):  # noqa: N802
+        super().focusInEvent(e)
+        self.recording.emit(True)
+
+    def focusOutEvent(self, e):  # noqa: N802
+        super().focusOutEvent(e)
+        self.recording.emit(False)
 
 
 class ScreenPreview(QWidget):

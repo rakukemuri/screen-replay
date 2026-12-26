@@ -19,6 +19,8 @@ ffmpeg/
 
 # Data created by the app on each PC
 settings.json
+settings.json.*
+settings.tmp
 logs/
 cache/
 clips/
