@@ -480,6 +480,10 @@ def list_monitors() -> list[dict]:
     return result
 
 
+def screen_names() -> list[str]:
+    return sorted(m["name"] for m in list_monitors())
+
+
 def _refresh_rate(device: str) -> int:
     """Current refresh rate of a display in Hz, 0 if unknown"""
     from ctypes import wintypes
@@ -982,7 +986,12 @@ class ObsController:
         self.base_size: tuple[int, int] | None = None
         self.output_size: tuple[int, int] | None = None
         self.monitor_name = ""
+        self.monitor_size: tuple[int, int] | None = None
         self.monitor_ids: list[str] = []  # ids of the displays in list_obs_monitors()
+        self._monitor_now: Any = None  # the display OBS records
+        self._monitor_guess = False  # the chosen display was off when it was set up, so this one may be another
+        self._screens: list[str] = []  # displays that were on at that moment, and at the last look
+        self._screens_seen: list[str] = []
         self.launched_by_us = False
         self.ready = False
         # start() or apply_config() stopped half-way, OBS runs without some of the settings: "all" or only the "live" ones
@@ -1384,8 +1393,8 @@ class ObsController:
         # our portable OBS has its own config folder, so its marks can be cleared even next to another OBS
         self._clear_crash_sentinel()
         # --disable-shutdown-check is ignored by OBS 33 but kept for older versions.
-        # No --startreplaybuffer: OBS starts the buffer 0.2 s after it begins to answer, and it hung when the video was
-        # set up at this very moment. configure() starts the buffer when everything is ready
+        # No --startreplaybuffer: OBS starts the buffer 0.2 s after it begins to answer, and refuses the video settings
+        # (or even hangs) when they come at this moment. configure() starts the buffer when everything is set up
         args = [
             str(self.exe), "--portable", "--minimize-to-tray", "--disable-shutdown-check", "--disable-updater",
             "--profile", self.profile, "--collection", self.collection,
@@ -1644,7 +1653,7 @@ class ObsController:
 
         base = self._setup_display()
         self._apply_video(base)
-        self._fit_display(base)
+        self._fit_display()
         self._setup_audio()
 
         needs_restart = (prev["mode"] != "Advanced" or prev["enc"] != enc
@@ -1732,15 +1741,38 @@ class ObsController:
                                     "capture_cursor": bool(cap["capture_cursor"])}
         self._ensure_input(DISPLAY_SOURCE, "monitor_capture", settings)
 
+        self._screens = self._screens_seen = screen_names()
         self._remember_display()
         key, value, size, name = self._pick_monitor_obs(int(cap["monitor"]))
         if key is not None:
             settings[key] = value
         # always re-applied: an existing source keeps its old capture method otherwise
         self.req("SetInputSettings", {"inputName": DISPLAY_SOURCE, "inputSettings": settings, "overlay": True})
-        self.monitor_name = name
+        self.monitor_name, self.monitor_size, self._monitor_now = name, size, value
         log.info("Monitor: %s (%dx%d), method %s", name or "default", *size, cap.get("method", "wgc"))
         return size
+
+    def follow_display(self) -> str:
+        """The chosen display was off when OBS was set up, so another one is recorded. Once more displays are on, OBS gets
+        the chosen one while the buffer keeps recording (a picture of another size gets black bars until the buffer
+        restarts). Returns its name if OBS has been switched to it"""
+        if not (self.ready and self._monitor_guess) or not self._start_lock.acquire(blocking=False):
+            return ""
+        try:
+            now = screen_names()
+            if not now or now == self._screens or now != self._screens_seen:  # Windows may still be arranging them
+                self._screens_seen = now
+                return ""
+            want, was = self.cfg["capture"].get("monitor_id"), self._monitor_now
+            if want and want not in [i.get("itemValue") for i in self._monitor_items()]:
+                self._screens = now  # it is still off
+                return ""
+            self.unfinished, self._finish_left = "live", 3
+            self._apply_live()
+            self.unfinished = ""
+            return self.monitor_name if self._monitor_now != was else ""
+        finally:
+            self._start_lock.release()
 
     def _monitor_items(self, prop: str = "monitor_id") -> list[dict]:
         """Displays in the order of OBS. A new source has "[Select a display to capture]" on top (value DUMMY): it is
@@ -1762,11 +1794,13 @@ class ObsController:
     def _remember_display(self) -> None:
         """Keeps the id of the chosen display next to its number, and the number right after the order has changed"""
         cap, items = self.cfg["capture"], self._monitor_items()
-        place = self._display_place(cap, items)
+        place, want = self._display_place(cap, items), cap.get("monitor_id")
         # the only display connected now says nothing about the one that was chosen by its number among several
-        if not 1 <= place <= len(items) or (len(items) == 1 and not cap.get("monitor_id")):
+        self._monitor_guess = (want not in [i.get("itemValue") for i in items]) if want else (
+            len(items) < 2 or place > len(items))
+        if not 1 <= place <= len(items) or (len(items) == 1 and not want):
             return
-        new = {"monitor": place, "monitor_id": cap.get("monitor_id") or items[place - 1].get("itemValue") or ""}
+        new = {"monitor": place, "monitor_id": want or items[place - 1].get("itemValue") or ""}
         try:
             if any(cap.get(k) != v for k, v in new.items()) and "monitor" in _read_user_settings().get("capture", {}):
                 log.info("The chosen display is number %d (was %s)", place, cap["monitor"])
@@ -1820,7 +1854,8 @@ class ObsController:
                      v.get("scale_filter", "bilinear"))
         self.base_size, self.output_size = (bw, bh), (ow, oh)
 
-    def _fit_display(self, base: tuple[int, int]) -> None:
+    def _fit_display(self) -> None:
+        base = self.base_size  # the frame of the video: a display that is changed while recording can have another size
         try:
             item_id = self.req("GetSceneItemId", {"sceneName": self.scene,
                                                   "sourceName": DISPLAY_SOURCE})["sceneItemId"]
@@ -2083,8 +2118,8 @@ class ObsController:
 
     def _apply_live(self) -> None:
         """Display, cursor and sound: OBS takes them while the buffer is recording"""
-        base = self._setup_display()
-        self._fit_display(base)
+        self._setup_display()
+        self._fit_display()
         self._setup_audio()
 
     def set_output_dir(self, folder: Path) -> None:

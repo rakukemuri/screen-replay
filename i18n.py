@@ -295,6 +295,8 @@ RU: dict[str, str] = {
     "Clips cannot be saved to {folder}: {e}": "В папку {folder} нельзя сохранять клипы: {e}",
     "Folder {folder} is not available now, clips go to {other}":
         "Папка {folder} сейчас недоступна, клипы сохраняются в {other}",
+    "The chosen display is on again and is being recorded": "Выбранный экран снова включён и записывается",
+    "The size of the picture stays the same until OBS restarts": "Размер кадра не изменится до перезапуска OBS",
     "Could not save the settings: {e}": "Не удалось сохранить настройки: {e}",
     # library
     "%d %b %Y, %H:%M": "%d.%m.%Y, %H:%M",

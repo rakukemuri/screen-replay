@@ -675,6 +675,11 @@ class MainWindow(QMainWindow):
                     st = self.ctrl.status()
                 except Exception as e:  # noqa: BLE001 - tried again a few times
                     log.warning("Could not complete the setup of OBS: %s", e)
+            if st["connected"]:
+                try:
+                    st["display"] = self.ctrl.follow_display()
+                except Exception as e:  # noqa: BLE001 - finish_setup() does the rest
+                    log.warning("Could not switch to the chosen display: %s", e)
             return st
 
         def done(st):
@@ -685,11 +690,23 @@ class MainWindow(QMainWindow):
                      else "running" if st["running"] else "stopped")
             self._idle_until = time.monotonic() + 6
             self._show_state(state)
+            if st.get("display"):
+                self._display_back(st["display"])
 
         def failed(_):
             self._status_busy = False
 
         run_bg(work, on_done=done, on_error=failed)
+
+    def _display_back(self, name: str):
+        log.info("The chosen display is on again and is recorded now: %s", name)
+        text, full = tr("The chosen display is on again and is being recorded"), ()
+        if self.ctrl.monitor_size != self.ctrl.base_size:
+            text += ". " + tr("The size of the picture stays the same until OBS restarts")
+            full = (tr("Restart OBS"), self.restart_obs)
+        self.toast.show_message(text, "ok", *full, ms=15000)
+        self._notify_hidden(text)
+        self.load_devices(force=True)
 
     def _show_state(self, state: str):
         c = th.theme.c
