@@ -27,7 +27,9 @@ import i18n
 from i18n import tr, tr_error
 import obs_controller as oc
 import replay
+import updates
 from gui import theme as th
+from gui.about import AboutPage
 from gui.library import Entry, LibraryPage, LibraryStore
 from gui.pages import HomePage, LogPage, SettingsPage
 from gui.player import PlayerPage
@@ -257,6 +259,8 @@ class MainWindow(QMainWindow):
             nav_button(key, text.replace("&", "&&"), icon)
         th.ICONS.setdefault("log", "\ue8a5")
         nav_button("log", tr("Log"), "log")
+        th.ICONS.setdefault("about", "\ue946")
+        nav_button("about", tr("About"), "about")
         sl.addStretch(1)
         self.toast = Toast()
         sl.addWidget(self.toast)
@@ -301,8 +305,9 @@ class MainWindow(QMainWindow):
         self.player = PlayerPage(self.store, self.toast)
         self.settings = SettingsPage(cfg)
         self.logpage = LogPage()
+        self.about = AboutPage(app_icon())
         self.pages = {"home": self.home, "library": self.library, "player": self.player, "settings": self.settings,
-                      "log": self.logpage}
+                      "log": self.logpage, "about": self.about}
         for p in self.pages.values():
             self.stack.addWidget(p)
 
@@ -320,6 +325,7 @@ class MainWindow(QMainWindow):
         self.settings.refreshDevices.connect(lambda: self.load_devices(force=True))
         self.settings.obsInstalled.connect(self._obs_installed)
         self.settings.obsRemoveRequested.connect(self._remove_obs)
+        self.about.installRequested.connect(self.install_update)
         names = self.ctrl.audio_inputs()
         self.settings.level_source = lambda role: self.ctrl.level(names[role]) if self.ctrl.connected else None
         self.home.level_source = self.settings.level_source  # live sound level in the Home "Sound" chips
@@ -465,6 +471,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
+        if hasattr(self, "side"):  # a low window: the menu closes up, so messages under it keep their room
+            self.side.layout().setSpacing(4 if self.height() >= 650 else 0)
         if hasattr(self, "stack"):
             self._sync_side_preview()
 
@@ -502,6 +510,20 @@ class MainWindow(QMainWindow):
     def restart_app(self):
         """Real exit, then a new copy: it is started from closeEvent and waits there until this one is gone"""
         self._restart = True
+        self.quit_app()
+
+    def install_update(self, path: Path, rel: updates.Release):
+        """About > Install: the installer waits until this copy has closed OBS and is gone, then starts the new one"""
+        if self.saving or self.player.exporting:
+            self.about.status.setText(tr("Wait until the clip is saved, then install the update"))
+            return
+        self.about.installing()
+        try:
+            updates.start_installer(path, rel)
+        except (OSError, RuntimeError) as e:
+            log.error("Could not start the update: %s", e)
+            self.about.install_failed(str(e))
+            return
         self.quit_app()
 
     def _update_preview(self):

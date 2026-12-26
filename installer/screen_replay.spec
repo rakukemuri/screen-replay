@@ -12,6 +12,7 @@ from version import __version__  # noqa: E402
 datas = [
     (str(ROOT / "gui" / "fonts"), "gui/fonts"),
     (str(ROOT / "subtitles.py"), "."),  # source for the speech worker that runs in the downloaded runtime Python
+    (str(ROOT / "CHANGELOG.md"), "."),  # change history on the About page
 ]
 datas += collect_data_files("imageio_ffmpeg", subdir="binaries")  # ffmpeg.exe for saving and export
 
