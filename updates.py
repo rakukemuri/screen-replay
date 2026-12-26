@@ -26,6 +26,7 @@ from version import __version__
 log = logging.getLogger("screen_replay.updates")
 
 REPO_URL = "https://github.com/rakukemuri/screen-replay"
+RELEASES_URL = REPO_URL + "/releases/latest"  # the page for an update by hand
 LATEST_API = "https://api.github.com/repos/rakukemuri/screen-replay/releases/latest"  # no drafts, no pre-releases
 ASSET_RE = re.compile(r"^ScreenReplay-Setup-\d+(?:\.\d+)+\.exe$")
 CHANGELOG = Path(__file__).resolve().with_name("CHANGELOG.md")  # in the bundle when installed

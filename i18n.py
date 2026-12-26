@@ -41,8 +41,10 @@ RU: dict[str, str] = {
     "You have the latest version": "У вас последняя версия",
     "Version {v} is available": "Доступна версия {v}",
     "What's new in {v}": "Что нового в {v}",
-    "Version {v} is downloaded. To install it the program closes and opens again, the replay buffer starts from zero, saved clips stay":
-        "Версия {v} скачана. Для установки программа закроется и откроется снова, буфер повтора начнётся заново, сохранённые клипы останутся",
+    "Version {v} is downloaded": "Версия {v} скачана",
+    "The program will close, update and open again. The replay buffer starts from zero, saved clips stay":
+        "Программа закроется, обновится и откроется снова. Буфер повтора начнётся заново, сохранённые клипы останутся",
+    "Download manually from GitHub": "Скачать вручную с GitHub",
     "Installing the update…": "Устанавливаю обновление…",
     "Could not check for updates: {msg}": "Не удалось проверить обновления: {msg}",
     "Could not download the update: {msg}": "Не удалось скачать обновление: {msg}",

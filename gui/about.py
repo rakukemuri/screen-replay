@@ -74,6 +74,12 @@ class AboutPage(QWidget):
         text.addStretch(1)
         text.addWidget(name)
         text.addWidget(self.status)
+        manual = QPushButton(tr("Download manually from GitHub"))
+        manual.setObjectName("ghost")
+        manual.setCursor(Qt.PointingHandCursor)
+        manual.setToolTip(updates.RELEASES_URL)
+        th.theme.set_icon(manual, "open")
+        manual.clicked.connect(lambda: self._browse(updates.RELEASES_URL))
         text.addStretch(1)
         row.addLayout(text, 1)
         self.btn = QPushButton()
@@ -81,7 +87,11 @@ class AboutPage(QWidget):
         self.btn.setMinimumWidth(190)
         self.btn.setCursor(Qt.PointingHandCursor)
         self.btn.clicked.connect(self._clicked)
-        row.addWidget(self.btn, 0, Qt.AlignVCenter)
+        side = QVBoxLayout()
+        side.setSpacing(6)
+        side.addWidget(self.btn)
+        side.addWidget(manual)
+        row.addLayout(side)
         box.addLayout(row)
         lay.addWidget(f)
 
@@ -121,7 +131,8 @@ class AboutPage(QWidget):
 
     # ---------- state ----------
     def _set(self, state: str, text: str):
-        """idle -> checking -> idle (up to date) or found -> downloading -> ready -> installing"""
+        """idle -> checking -> idle (up to date) or found -> downloading -> installing. One click checks, the second
+        one confirms the whole update. ready: downloaded, but a clip was being saved at that moment"""
         self.state = state
         label, icon = {
             "found": (tr("Update"), "save") if self._can_install() else (tr("Open on GitHub"), "open"),
@@ -172,7 +183,11 @@ class AboutPage(QWidget):
         run_bg(updates.latest, on_done=done, on_error=failed)
 
     def _set_found(self):
-        self._set("found", tr("Version {v} is available").format(v=self.release.version))
+        text = tr("Version {v} is available").format(v=self.release.version)
+        if self._can_install():
+            text += ". " + tr("The program will close, update and open again. The replay buffer starts from zero, "
+                              "saved clips stay")
+        self._set("found", text)
 
     def _download(self):
         self._cancel = ev = threading.Event()
@@ -181,8 +196,9 @@ class AboutPage(QWidget):
 
         def done(path):
             self.installer = path
-            self._set("ready", tr("Version {v} is downloaded. To install it the program closes and opens again, "
-                                  "the replay buffer starts from zero, saved clips stay").format(v=self.release.version))
+            self._set("ready", tr("Version {v} is downloaded").format(v=self.release.version))
+            if not ev.is_set():  # cancelled at the very last moment: wait for another click
+                self.installRequested.emit(path, self.release)
 
         def failed(msg):
             self._set_found()
