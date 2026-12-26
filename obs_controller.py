@@ -80,11 +80,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "video": {"fps": 60, "output_width": 1920, "output_height": 1080, "scale_filter": "bilinear"},
     "encoder": {
         "codec": "h264",
-        "rate_control": "CQP",  # Settings > Quality switches it to VBR with bitrate_kbps per level
-        "quality": "",          # best | high | balanced | compact (empty = old CQP setting)
-        "cqp": 23,
+        "rate_control": "VBR",
+        "quality": "",          # "mbps40" etc., written by Settings > Quality; empty = never chosen
+        "cqp": 23,              # only for rate_control = "CQP"
         "preset": "p2",
-        "bitrate_kbps": 20000,
+        "bitrate_kbps": 0,      # 0 = by the size of the recorded picture, see record_kbps()
         "keyframe_sec": 1,
         "x264_preset": "ultrafast",
     },
@@ -392,10 +392,23 @@ def find_obs_dir(configured: str | os.PathLike) -> Path:
     return p
 
 
-def estimate_buffer_mb(cfg: dict) -> int:
+def record_kbps(cfg: dict, screen: tuple[int, int] | None = None) -> int:
+    """Bitrate of the recording. Until the user has chosen one: 20 Mbit/s up to Full HD, 40 Mbit/s above.
+    It is the recorded picture that counts, not the display. screen = size of the display, if it is known"""
+    chosen = int(cfg["encoder"]["bitrate_kbps"])
+    if chosen > 0:
+        return chosen
+    if not screen:
+        mon = pick_windows_monitor(int(cfg["capture"]["monitor"]))
+        screen = (mon["width"], mon["height"]) if mon else (1920, 1080)
+    w, h = compute_output_size(*screen, int(cfg["video"]["output_width"]), int(cfg["video"]["output_height"]))
+    return 20000 if w * h <= 1920 * 1080 else 40000
+
+
+def estimate_buffer_mb(cfg: dict, screen: tuple[int, int] | None = None) -> int:
     """Buffer memory limit in MB: bitrate (video + audio) * duration * safety factor"""
-    enc, rp = cfg["encoder"], cfg["replay"]
-    kbps = float(enc["bitrate_kbps"]) + AUDIO_KBPS * len(TRACK_NAMES)
+    rp = cfg["replay"]
+    kbps = record_kbps(cfg, screen) + AUDIO_KBPS * len(TRACK_NAMES)
     mb = kbps * 1000 / 8 * float(rp["buffer_seconds"]) / (1024 * 1024) * float(rp["ram_safety_factor"])
     return int(math.ceil(mb / 64.0) * 64)
 
@@ -528,6 +541,16 @@ def display_hz(index: int, obs_names: list[str] | None = None) -> int:
                 return hit["hz"]
     mon = pick_windows_monitor(index)
     return mon["hz"] if mon else 0
+
+
+def display_size(index: int, obs_names: list[str] | None = None) -> tuple[int, int] | None:
+    """Size of the display picked in Settings, None if unknown"""
+    if index >= 1 and obs_names and index <= len(obs_names):
+        m = MONITOR_RE.search(obs_names[index - 1])
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    mon = pick_windows_monitor(index)
+    return (mon["width"], mon["height"]) if mon else None
 
 
 def fps_choices(hz: int, current: int) -> list[int]:
@@ -831,10 +854,10 @@ def encoder_codec(enc_id: str) -> str:
     return "h264"
 
 
-def build_encoder_settings(enc_id: str, cfg: dict) -> dict:
+def build_encoder_settings(enc_id: str, cfg: dict, screen: tuple[int, int] | None = None) -> dict:
     e = cfg["encoder"]
     rc = str(e["rate_control"]).upper()
-    kbps = int(e["bitrate_kbps"])
+    kbps = record_kbps(cfg, screen)
     keyint = int(e["keyframe_sec"])
     if enc_id == X264_ID:
         return {
@@ -1645,13 +1668,14 @@ class ObsController:
             "enc": self._get_profile_param("AdvOut", "RecEncoder"),
             "rb": self._get_profile_param("AdvOut", "RecRB"),
         }
+        base = self._setup_display()
+        self.buffer_mb = estimate_buffer_mb(self.cfg, base)
         for section, key, value in self._profile_params(enc):
             self.req("SetProfileParameter", {
                 "parameterCategory": section, "parameterName": key, "parameterValue": value,
             })
-        _update_json(self.profile_dir / "recordEncoder.json", build_encoder_settings(enc, self.cfg))
+        _update_json(self.profile_dir / "recordEncoder.json", build_encoder_settings(enc, self.cfg, base))
 
-        base = self._setup_display()
         self._apply_video(base)
         self._fit_display()
         self._setup_audio()
@@ -2086,7 +2110,7 @@ class ObsController:
                 live = live or left
             folder = clips_dir(cfg)
             self.cfg = cfg
-            self.buffer_mb = estimate_buffer_mb(cfg)
+            self.buffer_mb = estimate_buffer_mb(cfg, self.base_size)
             if self.connected and not restart and folder != self.clips_dir:
                 self.set_output_dir(folder)
             if not self.connected:

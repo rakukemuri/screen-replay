@@ -29,11 +29,11 @@ scale_filter = "bilinear"      # bilinear is the fastest; also bicubic, lanczos,
 
 [encoder]
 codec = "h264"                 # h264 | hevc | av1 (all three work on RTX 5070)
-rate_control = "CQP"           # CQP | VBR | CBR (Settings > Quality sets VBR + bitrate_kbps)
-quality = ""                   # best | high | balanced | compact (empty = CQP below)
-cqp = 23                       # lower = better quality and bigger files
+rate_control = "VBR"           # VBR | CBR | CQP (Settings > Quality sets VBR + bitrate_kbps)
+quality = ""                   # written by Settings > Quality, leave empty
+cqp = 23                       # only for CQP: lower = better quality and bigger files
 preset = "p2"                  # p1 (fastest) .. p7 (best quality)
-bitrate_kbps = 20000           # for VBR/CBR; for CQP used as an estimate for the buffer RAM limit
+bitrate_kbps = 0               # 0 = 20000 for a recording up to Full HD, 40000 for a larger one
 keyframe_sec = 1               # keyframe interval: more precise trimming without re-encoding
 x264_preset = "ultrafast"      # fallback if NVENC is not available
 

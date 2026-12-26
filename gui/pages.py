@@ -634,6 +634,7 @@ class SettingsPage(QWidget):
         self._row(g, tr("Capture method"), tr("WGC works with HDR and any GPU. DXGI is lighter, but may give a black screen"), self.method)
         self.fps = QComboBox()
         self._obs_displays: list[str] | None = None
+        self._quality_auto = False  # the user has not chosen a bitrate, the default is shown
         self.fps_hint = self._row(g, tr("Frame rate"), " ", self.fps)  # filled by _fill_fps and _fps_note
         self.res = QComboBox()
         for name, w, h in RESOLUTIONS:
@@ -842,6 +843,7 @@ class SettingsPage(QWidget):
         wrap.addWidget(foot)
         outer.addLayout(wrap)
 
+        self.quality.currentIndexChanged.connect(self._quality_picked)  # before _dirty
         for w in (self.display, self.method, self.fps, self.res, self.desk_dev, self.mic_dev, self.app_dev,
                   self.codec, self.quality):
             w.currentIndexChanged.connect(self._dirty)
@@ -1056,11 +1058,12 @@ class SettingsPage(QWidget):
         for i in reversed(range(self.quality.count())):
             if self.quality.itemData(i) not in fixed:
                 self.quality.removeItem(i)
+        self._quality_auto = int(e.get("bitrate_kbps", 0)) <= 0
         if str(e.get("rate_control", "")).upper() == "CQP":
             self.quality.insertItem(0, tr("CQ {q} (old setting)").format(q=int(e.get("cqp", 23))), "cq")
-            lvl = "cq"
+            lvl, self._quality_auto = "cq", False
         else:
-            kb = max(1, int(e.get("bitrate_kbps", 20000)) // 1000)
+            kb = max(1, self._default_kbps() if self._quality_auto else int(e["bitrate_kbps"])) // 1000
             lvl = f"mbps{kb}"
             if kb not in FIXED_MBPS:
                 pos = sum(1 for n in FIXED_MBPS if n < kb)
@@ -1341,16 +1344,33 @@ class SettingsPage(QWidget):
     def _collect_encoder(self) -> dict:
         enc = {"codec": self.codec.currentData()}
         lvl = str(self.quality.currentData() or "mbps20")
-        if lvl == "cq":
-            return enc  # old CQ setting untouched: no buffer restart for nothing
+        if lvl == "cq" or self._quality_auto:
+            return enc  # nothing chosen, or an old CQ setting untouched: no buffer restart for nothing
         enc.update(quality=lvl, rate_control="VBR", bitrate_kbps=int(lvl[4:]) * 1000)
         return enc
 
+    def _default_kbps(self) -> int:
+        """Bitrate for the resolution and the display selected now, while the user has not chosen any"""
+        w, h = self.res.currentData() or (1920, 1080)
+        screen = oc.display_size(int(self.display.currentData() or 0), self._obs_displays)
+        return oc.record_kbps({"encoder": {"bitrate_kbps": 0}, "capture": {"monitor": 0},
+                               "video": {"output_width": w, "output_height": h}}, screen)
+
+    def _quality_picked(self, *_):
+        if not self._loading:
+            self._quality_auto = False
+
     def _update_ram(self):
+        if self._quality_auto:  # the default follows the resolution
+            was, self._loading = self._loading, True
+            self._select(self.quality, f"mbps{self._default_kbps() // 1000}")
+            self._loading = was
         self._relabel_quality()
         tmp = copy.deepcopy(self.cfg)
         tmp["replay"]["buffer_seconds"] = self.buffer.value() * 60
         tmp["encoder"].update(self._collect_encoder())
+        if self._quality_auto:
+            tmp["encoder"]["bitrate_kbps"] = self._default_kbps()
         self.ram.setText(tr("RAM up to ≈ {gb:.1f} GB").format(gb=oc.estimate_buffer_mb(tmp) / 1024))
 
     def _dirty(self, *_):
