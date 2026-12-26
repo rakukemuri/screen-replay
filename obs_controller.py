@@ -985,7 +985,8 @@ class ObsController:
         self.monitor_ids: list[str] = []  # ids of the displays in list_obs_monitors()
         self.launched_by_us = False
         self.ready = False
-        self.unfinished = False  # start() or apply_config() stopped half-way: OBS runs without some of the settings
+        # start() or apply_config() stopped half-way, OBS runs without some of the settings: "all" or only the "live" ones
+        self.unfinished = ""
         self._finish_left = 0    # how many more times finish_setup() may try
         self.ws_port = int(self.cfg["websocket"]["port"])  # the port of our OBS, see _pick_port()
 
@@ -1039,10 +1040,10 @@ class ObsController:
             self.ws_port = self._pick_port()
             enc = self._pick_encoder(self._offline_encoders())
             self.prepare_configs(enc)
-            self.unfinished, self._finish_left = True, 3
+            self.unfinished, self._finish_left = "all", 3
             self._launch_and_connect(multi=self.is_running())
             self.configure()
-            self.ready, self.unfinished = True, False
+            self.ready, self.unfinished = True, ""
             log.info("Ready: replay buffer keeps the last %d min", int(self.cfg["replay"]["buffer_seconds"]) // 60)
 
     def finish_setup(self) -> None:
@@ -1054,8 +1055,11 @@ class ObsController:
             if self.unfinished and self.connected and self._finish_left > 0:
                 self._finish_left -= 1
                 log.info("Completing the setup of OBS that was interrupted")
-                self.configure()
-                self.ready, self.unfinished = True, False
+                if self.unfinished == "all":
+                    self.configure()
+                else:
+                    self._apply_live()
+                self.ready, self.unfinished = True, ""
                 log.info("OBS is set up")
         finally:
             self._start_lock.release()
@@ -2006,15 +2010,20 @@ class ObsController:
         Returns "none", "live" or "restart" """
         with self._start_lock:
             old = self.cfg
-            if not self.connected:  # a short drop of the connection is no reason to restart OBS and lose the buffer
+            # status() asks OBS, so a connection that broke a moment ago is noticed here and not half-way.
+            # A short drop is no reason to restart OBS and lose the buffer
+            if not self.status()["connected"]:
                 try:
                     self.ensure_connected(timeout=3)
                 except ObsError as e:
                     log.info("Applying settings without a connection to OBS: %s", e)
             restart = self.buffer_restart_reasons(cfg)
             live = self._changed(old, cfg, self.LIVE_KEYS)
-            if self.unfinished and not restart:
-                restart = ["a change that did not go through before"]
+            left = ["a change that did not go through before"] if self.unfinished else []
+            if self.unfinished == "all":
+                restart = restart or left
+            else:
+                live = live or left
             folder = clips_dir(cfg)
             self.cfg = cfg
             self.buffer_mb = estimate_buffer_mb(cfg)
@@ -2028,16 +2037,16 @@ class ObsController:
             elif restart:
                 log.info("Restarting the replay buffer to apply: %s", ", ".join(restart))
                 self.clips_dir = folder
-                self.ready, self.unfinished, self._finish_left = False, True, 3
+                self.ready, self.unfinished, self._finish_left = False, "all", 3
                 self.configure()
-                self.ready, self.unfinished = True, False
+                self.ready, self.unfinished = True, ""
                 log.info("Settings applied")
                 return "restart"
             elif live:
                 log.info("Applying live, the buffer keeps recording: %s", ", ".join(live))
-                base = self._setup_display()
-                self._fit_display(base)
-                self._setup_audio()
+                self.unfinished, self._finish_left = "live", 3
+                self._apply_live()
+                self.unfinished = ""
                 log.info("Settings applied")
                 return "live"
             else:
@@ -2046,6 +2055,12 @@ class ObsController:
         if mode == "start":
             self.start()
         return "restart"
+
+    def _apply_live(self) -> None:
+        """Display, cursor and sound: OBS takes them while the buffer is recording"""
+        base = self._setup_display()
+        self._fit_display(base)
+        self._setup_audio()
 
     def set_output_dir(self, folder: Path) -> None:
         """Another folder for clips while the buffer is recording. The replay buffer looks up its folder at every save,
