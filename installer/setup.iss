@@ -73,8 +73,15 @@ Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "{#AppName}"; Val
 ; the program downloads OBS itself (same code as Settings > Advanced > Components); skipped if it is there
 Filename: "{app}\{#AppExe}"; Parameters: "--install-obs --lang={language}"; StatusMsg: "{cm:GettingObs}"; Tasks: obs; Flags: waituntilterminated
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; an update started by the program itself (updates.py) is silent and opens the new version at the end
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsSelfUpdate
 
 [Code]
+function IsSelfUpdate(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;
+
 { The running program hides to the tray, so a window close would not end it: "--quit" asks it to exit
   the normal way (OBS is closed too) and waits until it is gone }
 procedure QuitRunningCopy();
