@@ -1383,10 +1383,11 @@ class ObsController:
             log.info("Created %s", pm)
         # our portable OBS has its own config folder, so its marks can be cleared even next to another OBS
         self._clear_crash_sentinel()
-        # --disable-shutdown-check is ignored by OBS 33 but kept for older versions
+        # --disable-shutdown-check is ignored by OBS 33 but kept for older versions.
+        # No --startreplaybuffer: OBS starts the buffer 0.2 s after it begins to answer, and it hung when the video was
+        # set up at this very moment. configure() starts the buffer when everything is ready
         args = [
-            str(self.exe), "--portable", "--minimize-to-tray", "--disable-shutdown-check",
-            "--disable-updater", "--startreplaybuffer",
+            str(self.exe), "--portable", "--minimize-to-tray", "--disable-shutdown-check", "--disable-updater",
             "--profile", self.profile, "--collection", self.collection,
         ]
         if multi:
