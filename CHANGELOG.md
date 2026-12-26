@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.5
+
+- New About page: version, change history and updates from GitHub in two clicks
+- A chosen display that was off is recorded again as soon as it is switched on
+- Better default quality: 20 Mbit/s up to Full HD, 40 Mbit/s above
+- Many fixes for saving clips, settings, OBS restarts and closing the program
+
 ## 1.0.4
 
 - Subtitles no longer turn Russian speech into English when a clip starts with music or game sound
