@@ -1739,7 +1739,8 @@ class ObsController:
         """Keeps the id of the chosen display next to its number, and the number right after the order has changed"""
         cap, items = self.cfg["capture"], self._monitor_items()
         place = self._display_place(cap, items)
-        if not 1 <= place <= len(items):
+        # the only display connected now says nothing about the one that was chosen by its number among several
+        if not 1 <= place <= len(items) or (len(items) == 1 and not cap.get("monitor_id")):
             return
         new = {"monitor": place, "monitor_id": cap.get("monitor_id") or items[place - 1].get("itemValue") or ""}
         try:
