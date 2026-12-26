@@ -1130,6 +1130,7 @@ class ObsController:
     def start_replay_buffer(self) -> None:
         if self.replay_buffer_active():
             return
+        self._wait_output_closed()
         self.req("StartReplayBuffer")
         if not self._wait_buffer(True, 10):
             raise ObsError("Replay buffer did not start. Check the OBS log in obs/config/obs-studio/logs")
@@ -1141,6 +1142,20 @@ class ObsController:
         self.req("StopReplayBuffer")
         if not self._wait_buffer(False, 10):
             raise ObsError("Could not stop the replay buffer to apply settings")
+        self._wait_output_closed()
+
+    def _wait_output_closed(self, timeout: float = 10) -> None:
+        """OBS reports the buffer as stopped while its encoder is still closing. A start at this moment is ignored
+        without an error, so the buffer would stay off"""
+        limit = time.monotonic() + timeout
+        while time.monotonic() < limit:
+            try:
+                outputs = self.req("GetOutputList").get("outputs") or []
+            except OBSSDKRequestError:
+                return
+            if not any(o.get("outputKind") == "replay_buffer" and o.get("outputActive") for o in outputs):
+                return
+            time.sleep(0.05)
 
     def shutdown(self) -> None:
         """Called when the program exits: always closes the portable OBS of this program.
@@ -1677,6 +1692,14 @@ class ObsController:
     def _input_names(self) -> dict[str, dict]:
         return {i["inputName"]: i for i in self.req("GetInputList").get("inputs", [])}
 
+    def _remove_input(self, name: str) -> None:
+        """OBS answers before the source is really gone. Until then its name is taken: a new source under it is refused,
+        and a source switched off and on again would be taken for a working one and then disappear"""
+        self.req("RemoveInput", {"inputName": name})
+        limit = time.monotonic() + 2
+        while name in self._input_names() and time.monotonic() < limit:
+            time.sleep(0.02)
+
     def _ensure_input(self, name: str, kind: str, settings: dict) -> None:
         inputs = self._input_names()
         if name in inputs:
@@ -1833,7 +1856,7 @@ class ObsController:
                                {"window": str(cap.get("discord_app") or DISCORD_WINDOW), "priority": 2})
             self._mute(DISCORD_SOURCE, False)
         elif DISCORD_SOURCE in self._input_names():
-            self.req("RemoveInput", {"inputName": DISCORD_SOURCE})
+            self._remove_input(DISCORD_SOURCE)
         log.info("Separate app (%s): %s", app_exe(str(cap.get("discord_app") or DISCORD_WINDOW)),
                  "separate track" if want_discord else "off")
         # Discord is already part of the system sound, so it stays out of the full mix (no double sound)
@@ -1900,7 +1923,7 @@ class ObsController:
             self._mute(own, False)
         elif exists:
             if remove_when_off:
-                self.req("RemoveInput", {"inputName": own})
+                self._remove_input(own)
             else:
                 self._mute(own, True)
         log.info("%s: %s%s", title, "on" if want else "off", f" ({device})" if want and device != "default" else "")
@@ -1914,7 +1937,7 @@ class ObsController:
         if name is None:
             name, temp = PROBE_SOURCE, True
             if PROBE_SOURCE in self._input_names():
-                self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                self._remove_input(PROBE_SOURCE)
             self.req("CreateInput", {"sceneName": self.scene, "inputName": PROBE_SOURCE, "inputKind": kind,
                                      "inputSettings": {}, "sceneItemEnabled": False})
         try:
@@ -1923,7 +1946,7 @@ class ObsController:
         finally:
             if temp:
                 try:
-                    self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                    self._remove_input(PROBE_SOURCE)
                 except OBSSDKRequestError:
                     pass
         return [(str(i.get("itemName")), str(i.get("itemValue"))) for i in items if i.get("itemEnabled", True)]
@@ -1936,7 +1959,7 @@ class ObsController:
         if name is None:
             name, temp = PROBE_SOURCE, True
             if PROBE_SOURCE in self._input_names():
-                self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                self._remove_input(PROBE_SOURCE)
             self.req("CreateInput", {"sceneName": self.scene, "inputName": PROBE_SOURCE, "inputKind": kind,
                                      "inputSettings": {}, "sceneItemEnabled": False})
         try:
@@ -1945,7 +1968,7 @@ class ObsController:
         finally:
             if temp:
                 try:
-                    self.req("RemoveInput", {"inputName": PROBE_SOURCE})
+                    self._remove_input(PROBE_SOURCE)
                 except OBSSDKRequestError:
                     pass
         return [(str(i.get("itemName")), str(i.get("itemValue"))) for i in items

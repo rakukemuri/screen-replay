@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import faulthandler
 import logging
 import os
 import logging.handlers
@@ -899,6 +900,7 @@ class MainWindow(QMainWindow):
             self._to_tray()
             return
         self.closing = True
+        _end_within(780 if self.saving else 240)  # when even the timer below cannot run
         if self.tray is not None:
             self.tray.hide()
         if self.instance_server is not None:  # from now on a new launch waits for our exit instead of waking us
@@ -914,11 +916,14 @@ class MainWindow(QMainWindow):
             self.hotkey.stop()
 
         def work():
-            self._wait_save()
-            limit = time.monotonic() + 5
-            while self.player.exporting and time.monotonic() < limit:  # a cancelled export removes its file
-                time.sleep(0.05)
-            self.ctrl.shutdown()
+            try:
+                self._wait_save()
+                limit = time.monotonic() + 5
+                while self.player.exporting and time.monotonic() < limit:  # a cancelled export removes its file
+                    time.sleep(0.05)
+                self.ctrl.shutdown()
+            finally:
+                _end_within(15)  # OBS is closed, nothing is left to wait for
 
         run_bg(work, on_done=lambda _: QApplication.quit(), on_error=lambda _: QApplication.quit())
         # safety net: never stay alive without a window if the shutdown work gets stuck
@@ -1116,6 +1121,26 @@ def _listen_for_second_launch(win) -> QLocalServer:
     return server
 
 
+def _end_within(sec: float) -> None:
+    """The process ends after this time at the latest, even when the window thread or Python itself is stuck: a copy that
+    never ends keeps the next one waiting for ever. Where it was stuck is written to app.log"""
+    stream = next((h.stream for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler)), None)
+    if stream is not None:
+        faulthandler.dump_traceback_later(sec, exit=True, file=stream)
+
+
+def _end_process(code: int) -> None:
+    """os._exit runs the exit code of every loaded DLL after Windows has killed all other threads, and one that waits for
+    such a thread never returns. TerminateProcess has no such step (Microsoft's advice for this case)"""
+    if sys.platform == "win32":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.TerminateProcess(k32.GetCurrentProcess(), code)
+    os._exit(code)
+
+
 def main() -> None:
     oc.enable_dpi_awareness()
     if sys.platform == "win32":  # own taskbar entry with our icon instead of the python.exe one
@@ -1169,7 +1194,7 @@ def main() -> None:
     # worker (thread pool tasks such as thumbnails / ffmpeg probes, Qt multimedia threads) and an old copy
     # was seen hanging there for hours with the window gone, holding the single-instance mutex
     logging.shutdown()
-    os._exit(code)
+    _end_process(code)
 
 
 if __name__ == "__main__":
