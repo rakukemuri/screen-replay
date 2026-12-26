@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6
+
+- The small preview is back in the side menu on every page except Home
+- Change history and update notes are shown in the language of the program, English or Russian
+
 ## 1.0.5
 
 - New About page: version, change history and updates from GitHub in two clicks

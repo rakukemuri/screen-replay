@@ -358,6 +358,7 @@ class TrimTimeline(QWidget):
 
 class Toast(QFrame):
     """Notification card that lives in the sidebar layout, so it never covers page content"""
+    changed = Signal()  # shown, hidden or given another text: the free height of the sidebar changed
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -398,6 +399,11 @@ class Toast(QFrame):
             self.action.setText(action)
         self.show()
         self._timer.start(ms)
+        self.changed.emit()
+
+    def hideEvent(self, e):  # noqa: N802
+        super().hideEvent(e)
+        self.changed.emit()
 
     def _on_action(self):
         self.hide()

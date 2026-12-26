@@ -1,10 +1,10 @@
-# Copies the notes from CHANGELOG.md into the releases already published
+# Copies the notes from CHANGELOG.md and CHANGELOG.ru.md into the releases already published
 name: Release notes
 
 on:
   push:
     branches: [main]
-    paths: [CHANGELOG.md]
+    paths: [CHANGELOG.md, CHANGELOG.ru.md, .github/release_notes.sh]
 
 permissions:
   contents: write

@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
-# Prints the CHANGELOG.md section of one version: release_notes.sh 1.0.3. Fails when there is none
+# Prints the notes of one version: release_notes.sh 1.0.3. English from CHANGELOG.md as is, Russian from
+# CHANGELOG.ru.md folded under a spoiler. Fails when either file has no section for the version
 set -euo pipefail
-notes=$(tr -d '\r' < CHANGELOG.md | awk -v v="$1" '/^## /{on=($2==v); next} on' | sed '/./,$!d')
-[ -n "$notes" ] || { echo "CHANGELOG.md has no section '## $1'" >&2; exit 1; }
-printf '%s\n' "$notes"
+section() {
+  local notes
+  notes=$(tr -d '\r' < "$1" | awk -v v="$2" '/^## /{on=($2==v); next} on' | sed '/./,$!d')
+  [ -n "$notes" ] || { echo "$1 has no section '## $2'" >&2; return 1; }
+  printf '%s\n' "$notes"
+}
+en=$(section CHANGELOG.md "$1")
+ru=$(section CHANGELOG.ru.md "$1")
+# updates.note_lines() reads this layout
+printf '%s\n\n<details><summary>Русский</summary>\n\n%s\n\n</details>\n' "$en" "$ru"

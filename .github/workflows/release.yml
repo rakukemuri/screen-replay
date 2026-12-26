@@ -23,7 +23,7 @@ jobs:
             echo "::error::the tag is $GITHUB_REF_NAME, version.py says $v"
             exit 1
           fi
-      - name: Release notes from CHANGELOG.md
+      - name: Release notes from CHANGELOG.md and CHANGELOG.ru.md
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: bash .github/release_notes.sh "${GITHUB_REF_NAME#v}" > release_notes.md

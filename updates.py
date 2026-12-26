@@ -30,6 +30,8 @@ RELEASES_URL = REPO_URL + "/releases/latest"  # the page for an update by hand
 LATEST_API = "https://api.github.com/repos/rakukemuri/screen-replay/releases/latest"  # no drafts, no pre-releases
 ASSET_RE = re.compile(r"^ScreenReplay-Setup-\d+(?:\.\d+)+\.exe$")
 CHANGELOG = Path(__file__).resolve().with_name("CHANGELOG.md")  # in the bundle when installed
+CHANGELOG_RU = CHANGELOG.with_name("CHANGELOG.ru.md")
+SPOILER_RE = re.compile(r"<details[^>]*>\s*<summary>.*?</summary>(.*?)(?:</details>|\Z)", re.S | re.I)
 UPDATE_DIR = APP_DIR / "cache" / "update"
 CAN_INSTALL = bool(getattr(sys, "frozen", False)) and sys.platform == "win32"
 
@@ -57,14 +59,22 @@ def is_newer(version: str, than: str = __version__) -> bool:
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
 
 
-def history(text: str | None = None) -> list[tuple[str, list[str]]]:
-    """CHANGELOG.md as [(version, [change, ...]), ...], in the order of the file (newest first)"""
-    if text is None:
-        try:
-            text = CHANGELOG.read_text(encoding="utf-8-sig")
-        except OSError as e:
-            log.warning("No change history: %s", e)
-            return []
+def history() -> list[tuple[str, list[str]]]:
+    """The change history in the language of the program, newest first. A version without a translation stays English"""
+    items = _read_history(CHANGELOG)
+    if i18n.LANG == "ru":
+        ru = dict(_read_history(CHANGELOG_RU))
+        items = [(v, ru.get(v) or lines) for v, lines in items]
+    return items
+
+
+def _read_history(path: Path) -> list[tuple[str, list[str]]]:
+    """A changelog file as [(version, [change, ...]), ...], in the order of the file"""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as e:
+        log.warning("No change history: %s", e)
+        return []
     out: list[tuple[str, list[str]]] = []
     for line in text.splitlines():
         if line.startswith("## "):
@@ -75,7 +85,13 @@ def history(text: str | None = None) -> list[tuple[str, list[str]]]:
 
 
 def note_lines(body: str) -> list[str]:
-    """The text of a GitHub release as plain lines"""
+    """The text of a GitHub release as plain lines: English, or the Russian text from its spoiler
+    (.github/release_notes.sh) when the program is in Russian"""
+    ru = SPOILER_RE.search(body)
+    if ru and i18n.LANG == "ru" and ru.group(1).strip():
+        body = ru.group(1)
+    else:
+        body = SPOILER_RE.sub("", body)
     return [re.sub(r"^\s*[-*]\s+", "", s).strip() for s in body.splitlines() if s.strip()]
 
 

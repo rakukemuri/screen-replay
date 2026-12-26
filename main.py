@@ -276,6 +276,8 @@ class MainWindow(QMainWindow):
         # live preview of the recorded screen: ~2 fps, small JPEG from OBS, paused while the window is hidden
         self.preview = ScreenPreview()
         sl.addWidget(self.preview)
+        # a message takes the room of the preview in a low window, and gives it back when it goes
+        self.toast.changed.connect(lambda: QTimer.singleShot(0, self._sync_side_preview))
         sl.addSpacing(8)
         self._preview_busy = False
         self.preview_timer = QTimer(self)
@@ -497,8 +499,12 @@ class MainWindow(QMainWindow):
         if want:
             lay = self.side.layout()
             hidden = self.preview.isHidden()
-            need = lay.sizeHint().height() + ((self.preview.heightForWidth(self.preview.width() or 192) + 4)
-                                              if hidden else 0)
+            # the width comes from the sidebar: a preview that was never laid out still reports Qt's 640 px,
+            # so it asked for 360 px of height and stayed hidden in every window but a very tall one
+            m = lay.contentsMargins()
+            width = self.side.width() - m.left() - m.right()
+            menu = lay.totalHeightForWidth(self.side.width())  # a message wraps, its height follows the width
+            need = max(menu, lay.sizeHint().height()) + (self.preview.heightForWidth(width) + lay.spacing() if hidden else 0)
             want = self.side.height() >= need
         # isHidden, not isVisible: before the window is first shown every widget reports "not visible",
         # so Home at start never hid the preview and it showed up there (user's report)
