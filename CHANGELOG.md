@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.7
+
+- The installer and the first start explain why OBS Studio is needed and how to install it yourself. An OBS you already have is not touched
+- New installs go to Program Files by default, installed copies stay where they are
+- Copy subtitles and edit several lines at once
+
 ## 1.0.6
 
 - The small preview is back in the side menu on every page except Home

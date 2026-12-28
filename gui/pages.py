@@ -597,6 +597,7 @@ class SettingsPage(QWidget):
     obsInstalled = Signal()
     trayChanged = Signal(bool)  # close button hides to the tray (saved at once, no Apply)
     obsRemoveRequested = Signal()
+    obsManualRequested = Signal()  # show the steps to install OBS by hand
     _obs_progress = Signal(float, str)          # fraction (-1 = busy), error text: from the download thread
     _model_progress = Signal(str, float, str)   # model, fraction (-1 = installing packages), error / "done"
 
@@ -785,9 +786,11 @@ class SettingsPage(QWidget):
         self.obs_btn = QPushButton(tr("Install"))
         self.obs_btn.setMinimumWidth(130)
         self.obs_btn.clicked.connect(self._obs_clicked)
+        self.obs_manual_btn = QPushButton(tr("Install it myself"))  # only while there is no OBS
+        self.obs_manual_btn.clicked.connect(self.obsManualRequested)
         self._row(g, "OBS Studio", tr("Records the screen in the background. The newest portable version from the official "
                                     "GitHub, about {mb} MB").format(mb=components.OBS_BYTES // 1_000_000),
-                  self._pair(self.obs_state, self.obs_btn))
+                  self._pair(self.obs_state, self.obs_manual_btn, self.obs_btn))
         self._obs_cancel = None
         self._obs_progress.connect(self._obs_update)
 
@@ -998,13 +1001,13 @@ class SettingsPage(QWidget):
         grid.addWidget(widget, r, 1, Qt.AlignRight)
         return h
 
-    def _pair(self, a: QWidget, b: QWidget) -> QWidget:
+    def _pair(self, *widgets: QWidget) -> QWidget:
         w = QWidget()
         l = QHBoxLayout(w)
         l.setContentsMargins(0, 0, 0, 0)
         l.setSpacing(10)
-        l.addWidget(a)
-        l.addWidget(b)
+        for x in widgets:
+            l.addWidget(x)
         return w
 
     def _folder(self, edit: QLineEdit) -> QWidget:
@@ -1179,6 +1182,7 @@ class SettingsPage(QWidget):
                                     tr("Closes OBS and deletes the downloaded OBS folder. You can install it again"))
             self.obs_btn.setEnabled(True)
             self.obs_btn.setVisible(True)
+            self.obs_manual_btn.setVisible(d is None)
         self._refresh_models()
 
     def _refresh_models(self):
@@ -1215,6 +1219,7 @@ class SettingsPage(QWidget):
         import threading
         self._obs_cancel = ev = threading.Event()
         self.obs_btn.setText(tr("Cancel"))
+        self.obs_manual_btn.hide()
         self._obs_update(0.0, "")
         emit = self._obs_progress.emit
 

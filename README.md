@@ -44,7 +44,7 @@ Screen Replay keeps the last minutes of your screen and sound in RAM using a por
 
 ## Download
 
-Get **ScreenReplay-Setup-x.y.z.exe** from the [latest release](https://github.com/rakukemuri/screen-replay/releases/latest) and run it. No administrator rights and no Python are needed: the installer puts the program into `%LOCALAPPDATA%\Programs\Screen Replay` (you can pick another folder), creates Start menu and desktop shortcuts and can start Screen Replay with Windows. Closing the window keeps it in the tray. On first start install OBS in **Settings → Advanced → Components**, it is downloaded from the official OBS releases. Windows Firewall may ask about OBS once: that is obs-websocket, which the app uses locally
+Get **ScreenReplay-Setup-x.y.z.exe** from the [latest release](https://github.com/rakukemuri/screen-replay/releases/latest) and run it. No Python is needed: the installer puts the program into `Program Files\Screen Replay` (you can pick another folder, or install only for yourself without administrator rights), creates Start menu and desktop shortcuts and can start Screen Replay with Windows. Closing the window keeps it in the tray. OBS Studio is required and downloaded separately from its official releases: the installer or the first start of the program offers it. The program uses only this own copy, an OBS you already have is not touched and can run at the same time. Windows Firewall may ask about OBS once: that is obs-websocket, which the app uses locally
 
 The uninstaller asks whether to remove OBS, speech models and settings. Your clips in `Recordings` and `Edited` are never deleted
 
@@ -61,14 +61,14 @@ For developers or if you prefer not to use the installer
    ```
 
 2. Run `run SCREEN_REPLAY.bat`. The first start creates a `.venv` folder and installs the Python packages, this takes a minute or two
-3. The app asks for OBS: open **Settings → Advanced → Components** and press **Install**. It downloads portable OBS Studio from the [official GitHub releases](https://github.com/obsproject/obs-studio/releases) into the program folder. An OBS you already have installed is not touched
+3. The app explains why it needs OBS: press **Download OBS** (or later **Settings → Advanced → Components → Install**). It downloads portable OBS Studio from the [official GitHub releases](https://github.com/obsproject/obs-studio/releases) into the program folder. An OBS you already have installed is not touched
 4. The replay buffer starts by itself. Press **Alt+F10** to save a clip (the hotkey can be changed in Settings)
 
 Clips go to `Videos\SCREEN REPLAY\Recordings` and edits to `Videos\SCREEN REPLAY\Edited` in your user folder. Both can be changed in Settings
 
 ### Manual OBS install
 
-If the download inside the app fails, download `OBS-Studio-33.0.3-Windows-x64.zip` from the [OBS releases page](https://github.com/obsproject/obs-studio/releases/tag/33.0.3) and unpack it into a folder next to `main.py`, so that the path looks like `OBS-Studio-33.0.3-Windows-x64\bin\64bit\obs64.exe`. The app finds it by itself
+You can install OBS yourself: the app shows the steps under **Install it myself**. Clear the OBS checkbox in the installer, download `OBS-Studio-33.0.3-Windows-x64.zip` from the [OBS releases page](https://github.com/obsproject/obs-studio/releases/tag/33.0.3) and unpack it (the ZIP, not the Installer) into its own folder inside the program folder, next to `Screen Replay.exe` or `main.py`, so that the path looks like `OBS-Studio-33.0.3-Windows-x64\bin\64bit\obs64.exe`. Press **Check** and the app finds it by itself. Do not put an OBS you already use there: the app changes its settings and can delete it
 
 ### Subtitles
 

@@ -9,13 +9,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QPoint, QPointF, QRect, QRegularExpression, QRectF, QSize, QSizeF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetricsF, QIcon, QPixmap, QPainter, QPainterPath,
-                           QPen, QRegularExpressionValidator)
+                           QKeySequence, QPen, QRegularExpressionValidator, QShortcut)
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFrame, QGraphicsItem, QGraphicsObject,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFrame, QGraphicsItem, QGraphicsObject,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
-                               QMessageBox, QProgressBar, QPushButton, QSlider, QStyle, QStyleOptionSlider,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QStyle, QStyleOptionSlider,
                                QSizePolicy, QTableWidget, QTableWidgetItem, QToolTip, QVBoxLayout, QGridLayout, QWidget)
 
 import media
@@ -553,6 +553,9 @@ _SVG = {
     "pause": "F:M6 4.5h4v15H6z M14 4.5h4v15h-4z",
     "back": "M19 12H5 M11 18l-6-6 6-6",
     "folder": "M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z",
+    "copy": "M10.5 8.5h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z "
+            "M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3",
+    "edit": "M4 20l1-4.5L16.5 4a2.1 2.1 0 0 1 3 0l.5.5a2.1 2.1 0 0 1 0 3L8.5 19z M14.5 6l3.5 3.5",
     "delete": "M4 7h16 M9 7V4.5h6V7 M6 7l1 13h10l1-13 M10 11v5 M14 11v5",
     "volume": "M11 5L6.5 9H3v6h3.5l4.5 4z M15.5 9a4.5 4.5 0 0 1 0 6 M18.5 6a8.5 8.5 0 0 1 0 12",
     "mute": "M11 5L6.5 9H3v6h3.5l4.5 4z M16 9.5l5 5 M21 9.5l-5 5",
@@ -2338,7 +2341,8 @@ class PlayerPage(QWidget):
 
 
 class SubtitleEditor(QDialog):
-    """Table of the recognised lines: fix the text in place, delete lines, click a time to jump there"""
+    """Table of the recognised lines: fix the text in place, delete lines, click a time to jump there.
+    Several selected lines are copied or edited together; with no selection these two take every line"""
 
     def __init__(self, parent, cues: list, seek):
         super().__init__(parent)
@@ -2349,8 +2353,8 @@ class SubtitleEditor(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
-        hint = QLabel(tr("Double-click a line to fix the text. Click a time to jump there. "
-                         "An empty line is removed"))
+        hint = QLabel(tr("Double-click a line to fix the text, or select several (Ctrl, Shift, Ctrl+A) to copy "
+                         "or edit them together. Click a time to jump there. An empty line is removed"))
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -2372,17 +2376,42 @@ class SubtitleEditor(QDialog):
                 if col == 1 and c.who == "discord":
                     it.setForeground(QColor(th.theme.c["accent"]))
                 self.table.setItem(i, col, it)
+        c = th.theme.c  # without this the table takes the colors of Windows, white in a dark theme
+        self.table.setStyleSheet(
+            f"QTableWidget {{ background: {c['surface2']}; color: {c['text']}; gridline-color: {c['border']}; "
+            f"border: 1px solid {c['border']}; selection-background-color: {c['accent']}; "
+            f"selection-color: {c['accent_text']}; }}"
+            f"QTableWidget::item:selected {{ background: {c['accent']}; color: {c['accent_text']}; }}"
+            f"QHeaderView {{ background: {c['surface2']}; }}"
+            f"QHeaderView::section {{ background: {c['surface2']}; color: {c['muted']}; border: none; "
+            f"border-bottom: 1px solid {c['border']}; padding: 4px; }}")
         self.table.itemChanged.connect(self._changed)
+        self.table.itemSelectionChanged.connect(self._show_selected)
+        self.table.installEventFilter(self)  # the table takes Ctrl+C and F2 for a single cell
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._menu)
         self.table.cellClicked.connect(lambda r, col: col == 0 and self.seek(self.cues[r].start))
         lay.addWidget(self.table, 1)
         row = QHBoxLayout()
+        self.btn_copy = _tool_button("copy", tr("Copy"), tr("Copy the text of the selected lines, or of all lines "
+                                                            "if none is selected (Ctrl+C)"))
+        self.btn_copy.clicked.connect(self._copy)
+        self.btn_edit = _tool_button("edit", tr("Edit"), tr("Edit the selected lines together, or all lines "
+                                                            "if none is selected (F2)"))
+        self.btn_edit.clicked.connect(self._edit)
         self.btn_del = _tool_button("delete", tr("Delete line"), tr("Delete the selected lines (Del)"))
         self.btn_del.clicked.connect(self._delete)
-        self.btn_del.setAutoDefault(False)  # Enter in the table must not delete the line
+        for b in (self.btn_copy, self.btn_edit, self.btn_del):
+            b.setAutoDefault(False)  # Enter in the table must not press them
+        self.note = QLabel()
+        self.note.setObjectName("muted")
         close = QPushButton(tr("Done"))
         close.setObjectName("primary")
         close.clicked.connect(self.accept)
+        row.addWidget(self.btn_copy)
+        row.addWidget(self.btn_edit)
         row.addWidget(self.btn_del)
+        row.addWidget(self.note)
         row.addStretch(1)
         row.addWidget(close)
         lay.addLayout(row)
@@ -2391,15 +2420,174 @@ class SubtitleEditor(QDialog):
         if it.column() == 2 and 0 <= it.row() < len(self.cues):
             self.cues[it.row()].text = it.text().strip()
 
+    def _selected(self) -> list[int]:
+        return sorted({i.row() for i in self.table.selectedIndexes()})
+
+    def _show_selected(self):
+        n = len(self._selected())
+        self.note.setText(tr("Selected: {n}").format(n=n) if n > 1 else "")
+
+    def _copy(self):
+        rows = self._selected() or range(len(self.cues))
+        lines = [t for t in (self.cues[r].text for r in rows) if t]
+        if lines:
+            QApplication.clipboard().setText("\n".join(lines))
+            self.note.setText(tr("Lines copied: {n}").format(n=len(lines)))
+
+    def _edit(self):
+        rows = self._selected() or list(range(len(self.cues)))
+        if len(rows) == 1:
+            self.table.setCurrentCell(rows[0], 2)
+            self.table.editItem(self.table.item(rows[0], 2))
+        elif rows:
+            dlg = SubtitleBulkEditor(self, [self.cues[r] for r in rows])
+            if dlg.exec():
+                for r, text in zip(rows, dlg.lines()):
+                    self.table.item(r, 2).setText(text)  # _changed() puts it into the cue
+            dlg.deleteLater()
+
+    def _menu(self, pos: QPoint):
+        if not self._selected():
+            return
+        m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
+        m.addAction(tr("Copy"), self._copy)
+        m.addAction(tr("Edit"), self._edit)
+        m.addAction(tr("Delete"), self._delete)
+        m.popup(self.table.viewport().mapToGlobal(pos))
+
     def _delete(self):
-        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
-        for r in rows:
+        for r in reversed(self._selected()):
             self.table.removeRow(r)
-            self.cues[r].text = ""  # removed by the page when the dialog closes
             del self.cues[r]
+
+    def eventFilter(self, obj, e):
+        if obj is self.table and e.type() == QEvent.KeyPress:
+            ctrl = e.modifiers() == Qt.ControlModifier
+            vk = e.nativeVirtualKey()  # the letters by their place on the keyboard: the layout may be Russian
+            if e.matches(QKeySequence.Copy) or (ctrl and vk == 0x43):
+                self._copy()
+                return True
+            if ctrl and vk == 0x41:
+                self.table.selectAll()
+                return True
+            if e.key() == Qt.Key_F2:
+                self._edit()
+                return True
+        return super().eventFilter(obj, e)
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Delete and self.table.state() != QAbstractItemView.EditingState:
             self._delete()
         else:
             super().keyPressEvent(e)
+
+
+class CueTextEdit(QPlainTextEdit):
+    """Plain text where every line is one subtitle, with the subtitle's time in the left margin"""
+
+    def __init__(self, cues: list, parent=None):
+        super().__init__(parent)
+        self.cues = cues
+        self.gutter = QWidget(self)
+        self.gutter.installEventFilter(self)
+        self.setPlainText("\n".join(" ".join(c.text.split()) for c in cues))
+        self.updateRequest.connect(lambda rect, dy: self.gutter.update())
+        c = th.theme.c
+        self.setStyleSheet(f"QPlainTextEdit {{ background: {c['surface2']}; color: {c['text']}; border: 1px solid "
+                           f"{c['border']}; selection-background-color: {c['accent']}; "
+                           f"selection-color: {c['accent_text']}; }}")
+
+    def _fit_gutter(self):
+        fm = self.fontMetrics()
+        w = max(fm.horizontalAdvance(fmt_time(c.start)) for c in self.cues) + 20
+        self.setViewportMargins(w, 0, 0, 0)
+        r = self.contentsRect()
+        self.gutter.setGeometry(r.left(), r.top(), w, r.height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_gutter()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._fit_gutter()
+
+    def eventFilter(self, obj, e):
+        if obj is self.gutter and e.type() == QEvent.Paint:
+            self._paint_gutter()
+            return True
+        return super().eventFilter(obj, e)
+
+    def _paint_gutter(self):
+        p = QPainter(self.gutter)
+        p.setFont(self.font())
+        h = self.fontMetrics().height()
+        block = self.firstVisibleBlock()
+        while block.isValid():
+            top = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
+            if top > self.gutter.height():
+                break
+            i = block.blockNumber()
+            cue = self.cues[i] if i < len(self.cues) else None  # a line too many has no time
+            p.setPen(QColor(th.theme.c["accent" if cue and cue.who == "discord" else "muted"]))
+            p.drawText(QRectF(0, top, self.gutter.width() - 10, h), Qt.AlignRight | Qt.AlignVCenter,
+                       fmt_time(cue.start) if cue else "?")
+            block = block.next()
+        p.end()
+
+
+class SubtitleBulkEditor(QDialog):
+    """The text of several subtitles in one field. A line of text is a subtitle, so their number must stay"""
+
+    def __init__(self, parent, cues: list):
+        super().__init__(parent)
+        self.setWindowTitle(tr("Edit lines: {n}").format(n=len(cues)))
+        self.resize(720, 460)
+        self.n = len(cues)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+        hint = QLabel(tr("Each line is one subtitle, its time is on the left. Keep the number of lines. "
+                         "An empty line removes the subtitle"))
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.edit = CueTextEdit(cues)
+        self.edit.textChanged.connect(self._check)
+        lay.addWidget(self.edit, 1)
+        row = QHBoxLayout()
+        self.note = QLabel()
+        self.note.setObjectName("muted")
+        cancel = QPushButton(tr("Cancel"))
+        cancel.clicked.connect(self.reject)
+        self.btn_ok = QPushButton(tr("Apply"))
+        self.btn_ok.setObjectName("primary")
+        self.btn_ok.setToolTip("Ctrl+Enter")
+        self.btn_ok.clicked.connect(self.accept)
+        for key in ("Ctrl+Return", "Ctrl+Enter"):
+            QShortcut(QKeySequence(key), self, self.btn_ok.click)
+        row.addWidget(self.note)
+        row.addStretch(1)
+        row.addWidget(cancel)
+        row.addWidget(self.btn_ok)
+        lay.addLayout(row)
+        self.edit.setFocus()
+        self._check()
+
+    def lines(self) -> list[str]:
+        """The lines of the field; empty ones past the last subtitle (left by a paste) do not count"""
+        out, block = [], self.edit.document().begin()
+        while block.isValid():
+            out.append(" ".join(block.text().split()))
+            block = block.next()
+        while len(out) > self.n and not out[-1]:
+            out.pop()
+        return out
+
+    def _check(self):
+        k = len(self.lines())
+        self.btn_ok.setEnabled(k == self.n)
+        self.note.setText("" if k == self.n else
+                          tr("Lines now: {k}, needed: {n}").format(k=k, n=self.n))

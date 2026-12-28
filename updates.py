@@ -173,7 +173,9 @@ def download(rel: Release, progress: Callable[[float], None] | None = None,
 def installer_args(path: Path, lang: str) -> list[str]:
     """Silent, but with the progress window. The tasks stay as they are on this PC (shortcut, start with Windows,
     OBS), so an update never brings back what the user has removed. /relaunch is ours, see [Run] in setup.iss"""
-    return [str(path), "/SILENT", "/NORESTART", f"/DIR={APP_DIR}", f"/LANG={lang}",
+    # the mode of this copy, so that setup does not ask: only an install for all users has the folder "uninstall"
+    mode = "/ALLUSERS" if (APP_DIR / "uninstall").is_dir() else "/CURRENTUSER"
+    return [str(path), "/SILENT", mode, "/NORESTART", f"/DIR={APP_DIR}", f"/LANG={lang}",
             "/MERGETASKS=!obs,!desktopicon,!autostart", "/relaunch=1"]
 
 

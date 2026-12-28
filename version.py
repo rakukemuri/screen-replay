@@ -1,2 +1,2 @@
 """Program version: shown in the installer and the exe properties"""
-__version__ = "1.0.6"
+__version__ = "1.0.7"

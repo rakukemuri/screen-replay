@@ -71,7 +71,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "scene": "Replay",
         "connect_timeout": 30,
     },
-    "websocket": {"host": "127.0.0.1", "port": 4455, "password": PUBLIC_PASSWORD},
+    "websocket": {"host": "127.0.0.1", "port": 4465, "password": PUBLIC_PASSWORD},
     "capture": {"monitor": 0, "monitor_id": "", "method": "wgc", "capture_cursor": True, "desktop_audio": True,
                 "microphone": False,
                 "desktop_device": "default", "mic_device": "default",
@@ -1067,7 +1067,7 @@ class ObsController:
                     log.info("Another OBS is running, leaving it alone and starting ours next to it")
                 else:
                     # an OBS without a reachable websocket (hung, half-closed, or another installation):
-                    # we cannot use it, so clear what is ours and start our own copy next to it
+                    # we cannot use it, so clear only what is ours and start our own copy next to it
                     self._clear_unusable_obs()
             self.ws_port = self._pick_port()
             enc = self._pick_encoder(self._offline_encoders())
@@ -1315,12 +1315,12 @@ class ObsController:
                 time.sleep(0.5)
 
     def _clear_unusable_obs(self) -> None:
-        """Kills running OBS processes that do not answer on the websocket and are either our portable copy
-        or cannot be identified (a hung OBS stuck while closing). Another OBS installation is left alone"""
+        """Kills hung OBS processes of our portable copy. Every other OBS is left alone, also one whose path Windows
+        does not tell: it may be the user's own, and users are promised that it is never touched"""
         for pid in find_obs_pids():
             path = process_path(pid)
             log.info("Running OBS without websocket: pid %d, %s", pid, path or "path unknown")
-            if path and not is_inside(path, self.obs_dir):
+            if not path or not is_inside(path, self.obs_dir):
                 log.info("It is another OBS installation, leaving it alone and starting ours next to it")
                 continue
             log.warning("Killing unresponsive OBS (pid %d)", pid)
@@ -1328,7 +1328,7 @@ class ObsController:
                            creationflags=CREATE_NO_WINDOW)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and any(
-                not path or is_inside(path, self.obs_dir) for path in map(process_path, find_obs_pids())):
+                path and is_inside(path, self.obs_dir) for path in map(process_path, find_obs_pids())):
             time.sleep(0.5)
 
     def _launch_and_connect(self, multi: bool = False) -> None:

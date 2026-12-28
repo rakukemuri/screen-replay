@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout, 
 
 import autostart
 import components
+from gui.obs_steps import ObsStepsDialog
 import hotkey as hk
 import i18n
 from i18n import tr, tr_error
@@ -361,6 +362,10 @@ class MainWindow(QMainWindow):
                                     .format(msg=oc.config_error), "warn", ms=15000)
         self._make_tray()
         self.settings.trayChanged.connect(lambda on: oc.save_user_settings({"gui": {"close_to_tray": on}}))
+        self._obs_box = None            # the open "OBS Studio is required" window
+        self._obs_steps = None          # the window with the steps to install OBS by hand
+        self.settings.obsManualRequested.connect(self._show_obs_steps)
+        self._obs_offer_waits = False   # it has to be shown when the window is opened
         self.start_obs()
 
     @property
@@ -407,6 +412,8 @@ class MainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+        if self._obs_offer_waits:  # OBS was missing at a start hidden in the tray
+            QTimer.singleShot(0, self._offer_obs)
 
     def quit_app(self):
         """Real exit (tray menu): the same path as closing the window without the tray, OBS is closed too"""
@@ -620,22 +627,69 @@ class MainWindow(QMainWindow):
 
         def failed(msg):
             log.error("Startup error: %s", msg)
-            if "OBS is not installed" in str(msg):  # a fresh copy: offer the installer in Settings
+            if "OBS is not installed" in str(msg):  # a fresh copy: explain what OBS is for and offer to download it
                 self.toast.show_message(tr("OBS is not installed yet. Install it in Settings > Advanced"), "warn",
                                         tr("Open"), self._open_components, ms=15000)
+                self._offer_obs()
             else:
                 self.toast.show_message(tr("Could not start OBS: {msg}").format(msg=tr_error(msg)), "error", ms=9000)
             done()
 
         run_bg(work, on_done=started, on_error=failed)
 
+    def _offer_obs(self):
+        """No OBS next to the program: says why it is needed, why it is downloaded separately and that the user's own OBS
+        is not involved (user asked). Shown at every start until OBS is there: nothing can be recorded without it"""
+        self._obs_offer_waits = not self.isVisible()  # hidden in the tray: asked when the window is opened
+        if self._obs_offer_waits or self._obs_box is not None or self.closing:
+            return
+        self.ctrl.refresh_paths()
+        if self.ctrl.exe.exists() or self.settings._obs_cancel is not None:  # there already, or being downloaded
+            return
+        box = self._obs_box = QMessageBox(QMessageBox.Information, "Screen Replay", tr("OBS Studio is required"),
+                                          parent=self)
+        box.setInformativeText(tr(
+            "Screen Replay records the screen with OBS Studio and cannot record without it.\n\n"
+            "OBS is a separate free program by other authors with its own license (GNU GPL), so it is not part of "
+            "Screen Replay and is downloaded from its official GitHub, about {mb} MB.\n\n"
+            "Already have OBS? Nothing happens to it. Screen Replay downloads its own copy into its own folder and uses "
+            "only that one. Your OBS, its settings, scenes and recordings are not used or changed, and both can run at "
+            "the same time.").format(mb=components.OBS_BYTES // 1_000_000))
+        get = box.addButton(tr("Download OBS"), QMessageBox.AcceptRole)
+        by_hand = box.addButton(tr("Install it myself"), QMessageBox.ActionRole)
+        later = box.addButton(tr("Later"), QMessageBox.RejectRole)
+        box.setDefaultButton(get)
+        box.setEscapeButton(later)
+
+        def closed(_=0):
+            self._obs_box = None
+            box.deleteLater()
+            if box.clickedButton() is get:
+                self._open_components()  # the progress is shown there
+                if self.settings._obs_cancel is None and components.obs_dir() is None:
+                    self.settings._obs_clicked()
+            elif box.clickedButton() is by_hand:
+                self._show_obs_steps()
+
+        box.finished.connect(closed)
+        box.open()
+
+    def _show_obs_steps(self):
+        """How to put OBS into the program folder by hand (user asked)"""
+        if self._obs_steps is None:
+            self._obs_steps = ObsStepsDialog(self)
+            self._obs_steps.found.connect(self._obs_installed)
+        self._obs_steps.show()
+        self._obs_steps.raise_()
+
     def _open_components(self):
         self.go("settings:hotkeys")
         QTimer.singleShot(0, lambda: self.settings.focus_widget(self.settings.obs_btn))
 
     def _obs_installed(self):
-        log.info("OBS installed from Settings, starting it")
+        log.info("OBS installed, starting it")
         self.ctrl.refresh_paths()
+        self.settings._refresh_components()
         self.toast.show_message(tr("OBS installed, starting the replay buffer"), "ok")
         self.start_obs()
 
@@ -1199,6 +1253,9 @@ def main() -> None:
     app.setApplicationName("Screen Replay")
     app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
+    if autostart.ENABLE_ARG in sys.argv[1:]:  # the installer, as the user who started it
+        autostart.set_enabled(True)
+        sys.exit(0)
     if QUIT_ARG in sys.argv[1:]:
         sys.exit(_quit_running_copy())
     th.init_theme()

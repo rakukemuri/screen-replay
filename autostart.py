@@ -13,6 +13,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"  # Task Manager's switch
 VALUE = "Screen Replay"
 TRAY_ARG = "--tray"
+ENABLE_ARG = "--enable-autostart"  # the installer's checkbox: switches it on and exits
 
 
 def command() -> str:

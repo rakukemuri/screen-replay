@@ -242,6 +242,40 @@ RU: dict[str, str] = {
     "Installing components…": "Устанавливаю компоненты…",
     "OBS is not installed yet. Install it in Settings > Advanced":
         "OBS ещё не установлена. Установи её в Настройки > Дополнительно",
+    "OBS Studio is required": "Нужна OBS Studio",
+    "Screen Replay records the screen with OBS Studio and cannot record without it.\n\n"
+    "OBS is a separate free program by other authors with its own license (GNU GPL), so it is not part of "
+    "Screen Replay and is downloaded from its official GitHub, about {mb} MB.\n\n"
+    "Already have OBS? Nothing happens to it. Screen Replay downloads its own copy into its own folder and uses "
+    "only that one. Your OBS, its settings, scenes and recordings are not used or changed, and both can run at "
+    "the same time.":
+        "Screen Replay записывает экран с помощью OBS Studio, без неё запись не работает.\n\n"
+        "OBS - отдельная бесплатная программа других авторов со своей лицензией (GNU GPL), поэтому она не входит в "
+        "Screen Replay и скачивается с официального GitHub, около {mb} МБ.\n\n"
+        "Уже пользуетесь OBS? С ней ничего не случится. Screen Replay скачивает отдельную копию в свою папку и "
+        "работает только с ней. Ваша OBS, её настройки, сцены и записи не используются и не меняются, обе могут "
+        "работать одновременно.",
+    "Download OBS": "Скачать OBS",
+    "Install it myself": "Установить самому",
+    "Install OBS yourself": "Как установить OBS самостоятельно",
+    "1. Open the OBS page and download the file OBS-Studio-{v}-Windows-x64.zip, a newer version is fine too. "
+    "Take the ZIP, not the Installer":
+        "1. Откройте страницу OBS и скачайте файл OBS-Studio-{v}-Windows-x64.zip, подойдёт и более новая версия. "
+        "Нужен именно ZIP, а не Installer",
+    "2. Unpack it into its own folder inside the program folder, so that this file is there:":
+        "2. Распакуйте его в отдельную папку внутри папки программы, чтобы получился такой файл:",
+    "3. Press Check. The program finds OBS by itself and starts recording":
+        "3. Нажмите \"Проверить\". Программа сама найдёт OBS и начнёт запись",
+    "Do not move or copy an OBS you already use here: the program changes the settings of the OBS in its "
+    "folder and can delete it":
+        "Не переносите и не копируйте сюда OBS, которой уже пользуетесь: у OBS в своей папке программа меняет "
+        "настройки и может её удалить",
+    "OBS page": "Страница OBS",
+    "Program folder": "Папка программы",
+    "Check": "Проверить",
+    "OBS is not found. The program folder must contain a folder with bin\\64bit\\obs64.exe in it":
+        "OBS не найдена. В папке программы должна быть папка, а в ней bin\\64bit\\obs64.exe",
+    "Later": "Позже",
     "OBS installed, starting the replay buffer": "OBS установлена, запускаю буфер",
     "Downloading OBS Studio from its official GitHub…": "Скачиваю OBS Studio с официального GitHub…",
     "Could not download OBS: {msg}\n\nYou can install it later in Settings > Advanced > Components":
@@ -457,8 +491,23 @@ RU: dict[str, str] = {
     "No speech found on the mic and Discord tracks": "На дорожках микрофона и Discord речь не найдена",
     "Recognition stopped": "Распознавание остановлено",
     "Speech recognition failed, see the log": "Распознавание не удалось, подробности в логе",
-    "Double-click a line to fix the text. Click a time to jump there. An empty line is removed":
-        "Двойной клик по строке - исправить текст. Клик по времени - перейти туда. Пустая строка удаляется",
+    "Double-click a line to fix the text, or select several (Ctrl, Shift, Ctrl+A) to copy "
+    "or edit them together. Click a time to jump there. An empty line is removed":
+        "Двойной клик по строке - исправить текст. Выдели несколько (Ctrl, Shift, Ctrl+A), чтобы скопировать "
+        "или править их вместе. Клик по времени - перейти туда. Пустая строка удаляется",
+    "Edit": "Править",
+    "Copy the text of the selected lines, or of all lines if none is selected (Ctrl+C)":
+        "Скопировать текст выделенных строк, а если ничего не выделено - всех (Ctrl+C)",
+    "Edit the selected lines together, or all lines if none is selected (F2)":
+        "Править выделенные строки вместе, а если ничего не выделено - все (F2)",
+    "Selected: {n}": "Выделено: {n}",
+    "Lines copied: {n}": "Скопировано строк: {n}",
+    "Edit lines: {n}": "Правка строк: {n}",
+    "Each line is one subtitle, its time is on the left. Keep the number of lines. "
+    "An empty line removes the subtitle":
+        "Каждая строка - один субтитр, слева его время. Не меняй количество строк. "
+        "Пустая строка удаляет субтитр",
+    "Lines now: {k}, needed: {n}": "Сейчас строк: {k}, нужно: {n}",
     "Time": "Время",
     "Voice": "Голос",
     "Text": "Текст",
